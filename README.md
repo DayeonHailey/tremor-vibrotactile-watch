@@ -39,13 +39,13 @@ The watch electronics are split into two rigid boards (about 26.8 × 37 mm for t
 | Molex PicoBlade connectors | Board-to-board, battery, and motor connections |
 | Soft-power jumper, ESD protection | Power control and protection on the user-switch line |
 
-![Rendering of the v2 boards](hardware/images/v2_render.png)
+![Rendering of the v2 board](hardware/images/v2_render.png)
 
 ## Hardware Files
 
 - Schematic: [`hardware/images/schematic.png`](hardware/images/schematic.png)
 - PCB v1 (single flexible PCB): [`hardware/images/pcb_v1.png`](hardware/images/pcb_v1.png)
-- PCB v2 (two rigid boards): [`hardware/images/pcb_v2.png`](hardware/images/pcb_v2.png)
+- PCB v2 (rigid board): [`hardware/images/pcb_v2.png`](hardware/images/pcb_v2.png)
 
 ## Firmware
 
