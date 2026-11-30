@@ -44,7 +44,7 @@ The watch electronics are split into two rigid boards (about 26.8 × 37 mm for t
 ## Hardware Files
 
 - Schematic: <img src =hardware/images/schematic.png />
-- PCB v1 (single flexible PCB): [`hardware/images/pcb_v1.png`](hardware/images/pcb_v1.png)
+- PCB v1 (flexible PCB): [`hardware/images/pcb_v1.png`](hardware/images/pcb_v1.png)
 - PCB v2 (rigid board): [`hardware/images/pcb_v2.png`](hardware/images/pcb_v2.png)
 
 ## Firmware
