@@ -45,10 +45,10 @@ The watch electronics are split into two rigid boards (about 26.8 × 37 mm for t
 ## Hardware Files
 - **Schematic:**
   <br>
-  <img src =hardware/images/schematic.png width="800" />
+  <p align="center"><img src =hardware/images/schematic.png width="800" /></p>
 - **PCB v1 (flexible PCB):**
   <br>
-  <img src = hardware/images/pcb_v1.png width="500" />
+  <p align="center"><img src = hardware/images/pcb_v1.png width="500" /></p>
 ## Firmware
 
 PlatformIO project (Arduino framework, board `xiaoblesense_adafruit`).
