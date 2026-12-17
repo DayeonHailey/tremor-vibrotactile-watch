@@ -3,7 +3,14 @@
 
 // DRV2605L driver (FIRMWARE_SPEC §6). No decision logic: takes on/off only.
 
-void Haptic_Init();
+#include <stdint.h>
+
+// false if the DRV2605L does not answer or reports a wrong device ID (err_code DRV, BLE_SPEC §7)
+bool Haptic_Init();
+// Reads the device ID and checks that the LRA configuration is still there. Call about once per second;
+// false → call Haptic_Init again (a chip that reset on its own answers but has lost its configuration).
+bool Haptic_Check();
+uint16_t Haptic_I2cErrors();
 // Call every sample. on → RTP kVibLevel; on → off → RTP 0, then standby after kBrakeMs.
 // Writes I2C only when the state changes.
 void Haptic_Drive(bool on);

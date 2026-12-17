@@ -13,6 +13,7 @@
 #include "ble_link.h"
 #include "backup_log.h"
 #include "qspi_flash.h"
+#include "battery.h"
 
 // Serial commands (line based; replies start with '#' to separate them from CSV):
 // Each command calls the same Device::cmd* function as the BLE Ctrl path; the reply shows the RespStatus.
@@ -40,7 +41,10 @@ static uint32_t qspi_retry_ms = 0;
 // Error code (BLE_SPEC §7 err_code). Init failures do not halt; retried every 1 s.
 static constexpr uint8_t kErrNone = icd::ERR_NONE;
 static constexpr uint8_t kErrImuInit = icd::ERR_IMU_INIT;
-static uint8_t err_code = kErrNone;
+static uint8_t err_code = kErrNone;   // IMU only; the others are combined in bleErrCode()
+static bool drv_ok = false;
+static uint32_t drv_check_ms = 0;
+static constexpr uint32_t kDrvCheckMs = 1000;
 static uint64_t device_id = 0;
 
 // MTU exchange completes shortly after connecting, so MTU_LOW is reported only if still low after this time
@@ -270,6 +274,12 @@ static void printStats() {
     Serial.print(" ts_stale_irq=");         Serial.print(s.ts_stale_irq);
     Serial.print(" irq_count=");            Serial.print(s.irq_count);
     Serial.print(" gyro_clip=");            Serial.println(s.gyro_clip);
+    Serial.print("# power battery_mv=");    Serial.print(Battery_mV());
+    Serial.print(" pct=");                  Serial.print(Battery_Percent());
+    Serial.print(" charging=");             Serial.print(Battery_Charging() ? 1 : 0);
+    Serial.print(" usb=");                  Serial.print((NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk) ? 1 : 0);
+    Serial.print(" drv_ok=");               Serial.print(drv_ok ? 1 : 0);
+    Serial.print(" drv_i2c_err=");          Serial.println(Haptic_I2cErrors());
     Serial.print("# ble conn=");            Serial.print(ble::connected() ? 1 : 0);
     Serial.print(" data_sub=");             Serial.print(ble::dataSubscribed() ? 1 : 0);
     Serial.print(" mtu=");                  Serial.print(ble::mtu());
@@ -392,10 +402,12 @@ static void pollSerial() {
 }
 
 // ---------------------------------------------------------------------------
-// Power LED (XIAO nRF52840 RGB LED is active-LOW)
-//   USB connected (VBUS detected) → green ON
-//   battery only                  → blue ON
-static void powerLedInit() {
+// Status LED (BLE_SPEC §8; XIAO RGB LED is active-LOW), highest priority first:
+//   error (err_code ≠ 0)  red on
+//   TRIAL                 green, slow blink (1 s on / 1 s off)
+//   connected             green on
+//   advertising           blue, 0.1 s flash every 1 s
+static void ledInit() {
     pinMode(LED_RED, OUTPUT);
     pinMode(LED_GREEN, OUTPUT);
     pinMode(LED_BLUE, OUTPUT);
@@ -409,18 +421,35 @@ static void powerLedInit() {
     }
 }
 
-static void powerLedUpdate() {
-    static uint32_t last_ms = 0;
-    static int8_t   last_usb = -1;
-    const uint32_t now = millis();
-    if (now - last_ms < 500) return;
-    last_ms = now;
+static uint8_t bleErrCode();
 
-    const bool usb = (NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk) != 0;
-    if (usb == last_usb) return;
-    last_usb = usb;
-    digitalWrite(LED_GREEN, usb ? LOW : HIGH);
-    digitalWrite(LED_BLUE,  usb ? HIGH : LOW);
+static void ledUpdate() {
+    static uint8_t last = 0xFF;
+    const uint32_t now = millis();
+    bool r = false, g = false, b = false;
+    if (bleErrCode() != icd::ERR_NONE) r = true;
+    else if (dev.state() == icd::STATE_TRIAL) g = (now / 1000) % 2 == 0;
+    else if (ble::connected()) g = true;
+    else b = now % 1000 < 100;
+    const uint8_t v = (r ? 1 : 0) | (g ? 2 : 0) | (b ? 4 : 0);
+    if (v == last) return;   // write the pins only on a change
+    last = v;
+    digitalWrite(LED_RED, r ? LOW : HIGH);
+    digitalWrite(LED_GREEN, g ? LOW : HIGH);
+    digitalWrite(LED_BLUE, b ? LOW : HIGH);
+}
+
+// DRV2605L: checked once per second, re-initialised when it does not answer (err_code DRV)
+static void serviceDrv() {
+    if (millis() - drv_check_ms < kDrvCheckMs) return;
+    drv_check_ms = millis();
+    if (drv_ok) {
+        drv_ok = Haptic_Check();
+        if (!drv_ok) Serial.println("# DRV2605L not answering or lost its configuration");
+    } else if (Haptic_Init()) {
+        drv_ok = true;
+        Serial.println("# DRV2605L ok");
+    }
 }
 
 // §9: restore the last SET_PARAMS (CFG_VALID only if the CRC matches), then an in-progress trial (§8)
@@ -485,12 +514,15 @@ static void serviceLog() {
 }
 
 void setup() {
-    powerLedInit();
+    ledInit();
     // Do not wait for Serial so the device also runs on battery without USB
     Serial.begin(kSerialBaud);
     timebase_init();
 
-    Haptic_Init();
+    drv_ok = Haptic_Init();
+    drv_check_ms = millis();
+    if (!drv_ok) Serial.println("# DRV2605L not answering, retrying every 1 s");
+    Battery_Init();
     if (!imuInit()) {
         err_code = kErrImuInit;
         imu_retry_ms = millis();
@@ -514,7 +546,7 @@ void setup() {
     restoreFromFlash();
     ble::begin(device_id);
 
-    Serial.println("# Tremor watch FW (spec v1.1, BLE_SPEC S5: backup log)");
+    Serial.println("# Tremor watch FW (spec v1.1, BLE_SPEC S6: battery, LED)");
     printParams();
 }
 
@@ -525,6 +557,7 @@ static bool mtuOk() { return ble::mtu() >= icd::kMinMtu; }
 
 static uint8_t bleErrCode() {
     if (err_code != kErrNone) return err_code;
+    if (!drv_ok) return icd::ERR_DRV;
     if (ble::connected() && !mtuOk() && millis() - connected_ms >= kMtuGraceMs) return icd::ERR_MTU_LOW;
     if (!blog.mounted() || blog.failed()) return icd::ERR_QSPI;   // last: does not stop an experiment
     return icd::ERR_NONE;
@@ -563,14 +596,15 @@ static void sendStatus() {
     st.trial_id = dev.trialId();
     st.flags = dev.flags();
     st.err_code = bleErrCode();
-    st.battery_mv = 0;    // S6
+    st.battery_mv = Battery_mV();
     st.log_free_kb = blog.freeKb();
     st.seq_now = imuNextSeq();
     st.gap_seq_start = dev.gapStart();
     st.gap_seq_end = dev.gapEnd();
     st.fifo_overrun = s.fifo_overrun;
     st.notify_fail = ble::notifyFail();
-    st.i2c_err = s.i2c_err;
+    const uint32_t i2c = (uint32_t)s.i2c_err + Haptic_I2cErrors();   // IMU + DRV2605L
+    st.i2c_err = (uint16_t)(i2c > 0xFFFF ? 0xFFFF : i2c);
     st.gyro_clip = s.gyro_clip;
     st.conn_interval_x125 = ble::connIntervalX125();
     st.mtu = ble::mtu();
@@ -635,7 +669,10 @@ static void processBatch(const ImuBatch& b, bool profiling, uint32_t cyc_imu) {
 }
 
 void loop() {
-    powerLedUpdate();
+    Battery_Update(millis());
+    ble::setBattery(Battery_Percent());
+    serviceDrv();
+    ledUpdate();
     pollSerial();
     serviceBle();
     serviceLog();

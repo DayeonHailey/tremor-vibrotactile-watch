@@ -158,7 +158,7 @@ void begin(uint64_t device_id) {
     bledis.setFirmwareRev(fw_rev);
     bledis.begin();
     blebas.begin();
-    blebas.write(0);   // real value in S6
+    blebas.write(0);
 
     icd::makeUuid128(icd::kUuidService, uuid_svc);
     icd::makeUuid128(icd::kUuidData, uuid_data);
@@ -235,6 +235,13 @@ void pumpData(void (*on_sent)(uint32_t seq0, uint8_t n)) {
         tx_head = (uint8_t)((tx_head + 1) % kTxLen);
         --tx_count;
     }
+}
+
+void setBattery(uint8_t percent) {
+    static int16_t last = -1;
+    if (percent == last) return;
+    last = percent;
+    blebas.write(percent);
 }
 
 void sendStatus(const icd::StatusPkt& st) {

@@ -28,6 +28,7 @@ bool popCtrl(CtrlMsg* out);     // call from loop
 void queueData(const icd::DataPkt& pkt);
 // Call from loop. on_sent is called for every packet accepted by the radio.
 void pumpData(void (*on_sent)(uint32_t seq0, uint8_t n));
+void setBattery(uint8_t percent);     // BAS level (Read only; changes are not notified)
 void sendStatus(const icd::StatusPkt& st);   // update Read value + notify if subscribed
 void sendResp(uint8_t req_id, uint8_t cmd, uint8_t status, const void* payload = nullptr,
               uint8_t len = 0);
