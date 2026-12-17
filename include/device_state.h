@@ -10,14 +10,16 @@
 // is rejected during TRIAL. In every other state the motor is off regardless of mode.
 //
 // Gap tracking (§8): if the link drops during TRIAL, the trial continues. The gap is the half-open
-// seq range [gap_seq_start, gap_seq_end): start = first seq not delivered before the drop,
-// end = next seq when the PC re-subscribes to Data. GAP_PENDING stays set until the next STREAM command.
+// seq range [gap_seq_start, gap_seq_end): end = next seq when the PC re-subscribes to Data. Packets queued in
+// the radio when the link died may or may not have arrived, so start is moved back by that queue
+// (kMaxInFlightSamples): the range always covers the loss but may include samples the PC already has. GAP_PENDING stays set until the next STREAM command.
 
 #include <stddef.h>
 #include <stdint.h>
 #include "icd.h"
 #include "tremor_gate.h"
 #include "haptic_controller.h"
+#include "backup_log.h"
 
 // In-progress trial record (§8): written at TRIAL_START, deleted at TRIAL_END, used to resume after a reboot.
 struct TrialRecord {
@@ -37,6 +39,8 @@ class DeviceStore {
 
 class Device {
   public:
+    static constexpr uint32_t kMaxInFlightSamples = icd::kHvnQueueLen * icd::kSamplesPerPkt;
+
     // Link state, reported every loop by main. Edges drive the state machine.
     struct Link {
         bool     connected;
@@ -47,6 +51,7 @@ class Device {
 
     void setInfo(const icd::InfoPayload& info) { info_ = info; }
     void setStore(DeviceStore* s) { store_ = s; }
+    void setLog(BackupLog* l) { log_ = l; }
     void updateLink(const Link& l);
 
     // --- Boot-time restore (§9). Nothing is written back to the store. ---
@@ -73,6 +78,7 @@ class Device {
     bool shouldSendData() const;
     void onDataSent(uint32_t seq0, uint8_t n);   // call only when the notify succeeded
     bool motorOn(const GateOutput& g, uint32_t now_ms) const;
+    void markStatusDirty() { status_dirty_ = true; }
     bool takeStatusDirty();                      // true once after a state/flag change
 
     // --- Commands (return icd::RespStatus) ---
@@ -84,6 +90,8 @@ class Device {
     uint8_t cmdStream(uint8_t on);
     uint8_t cmdTestPulse(uint16_t ms, uint32_t now_ms);
     uint8_t cmdGateReset();
+    uint8_t cmdLogInfo(icd::LogInfoPayload* out) const;
+    uint8_t cmdLogErase(uint32_t now_ms);
     uint8_t cmdSetParamField(const char* name, float value);   // Serial-only convenience
 
     // Binary Ctrl frame [cmd][req_id][args…] → status + payload. PING is handled in the BLE callback.
@@ -94,6 +102,7 @@ class Device {
     bool applyParams(const icd::ParamsWire& w);   // §6.1 checks + apply to the gate
 
     DeviceStore*     store_ = nullptr;
+    BackupLog*       log_ = nullptr;
     bool             rebooted_in_trial_ = false;
     TremorGate       gate_;
     HapticController hctrl_;
@@ -111,6 +120,7 @@ class Device {
     Link     link_ = {false, false, false, 0};
     uint32_t last_sent_end_ = 0;   // seq following the last delivered packet
     bool     sent_any_ = false;
+    uint32_t trial_seq0_ = 0;      // next seq when the trial started; a gap cannot begin earlier
     bool     gap_open_ = false;    // link dropped during TRIAL, not yet re-subscribed
     bool     gap_pending_ = false;
     uint32_t gap_start_ = 0, gap_end_ = 0;

@@ -28,10 +28,28 @@ static volatile uint8_t q_head = 0;   // next slot to write (changed only by the
 static volatile uint8_t q_tail = 0;   // next slot to read (changed only by loop)
 
 // Notify TX queue. With the default of 3, missing a single event at a 60 ms connection interval fills it
-// and notify() fails after waiting 100 ms (seen as notify_fail in B1). ~380 ms worth at 26 packets/s.
-static constexpr uint8_t  kHvnQueue = 10;
+// (seen as notify_fail in B1). ~380 ms worth at 26 packets/s.
+//
+// BLECharacteristic::notify() waits up to 100 ms for a free slot. While a link is dying (until the 4 s
+// supervision timeout) that would stall loop() on every packet and delay the gate and the motor, so all
+// notifications call sd_ble_gatts_hvx directly, which returns at once when the queue is full.
+static constexpr uint8_t  kHvnQueue = icd::kHvnQueueLen;
 static constexpr uint16_t kMtuMax = 247;
 static constexpr uint16_t kEventLenX125 = 100;   // same as BANDWIDTH_MAX
+
+// Data packets waiting for a radio slot (loop only)
+static constexpr uint8_t kTxLen = 64;
+static icd::DataPkt tx[kTxLen];
+static uint8_t tx_head = 0, tx_count = 0;
+
+static uint32_t hvx(BLECharacteristic* chr, uint16_t h, const void* data, uint16_t len) {
+    ble_gatts_hvx_params_t p = {};
+    p.handle = chr->handles().value_handle;
+    p.type = BLE_GATT_HVX_NOTIFICATION;
+    p.p_len = &len;
+    p.p_data = (const uint8_t*)data;
+    return sd_ble_gatts_hvx(h, &p);
+}
 
 static char dev_name[20];
 static char fw_rev[16];
@@ -44,8 +62,12 @@ void sendResp(uint8_t req_id, uint8_t cmd, uint8_t status, const void* payload, 
     buf[2] = status;
     if (len) memcpy(buf + icd::kRespHeader, payload, len);
     const uint16_t h = conn_hdl;
-    if (h != BLE_CONN_HANDLE_INVALID && chr_resp->notifyEnabled(h))
-        chr_resp->notify(h, buf, icd::kRespHeader + len);
+    if (h == BLE_CONN_HANDLE_INVALID || !chr_resp->notifyEnabled(h)) return;
+    // Every command needs its Resp, so wait briefly for a slot (normally one connection interval)
+    for (int i = 0; i < 20; ++i) {
+        if (hvx(chr_resp, h, buf, icd::kRespHeader + len) != NRF_ERROR_RESOURCES) return;
+        delay(5);
+    }
 }
 
 static void onCtrlWrite(uint16_t hdl, BLECharacteristic*, uint8_t* data, uint16_t len) {
@@ -189,18 +211,36 @@ uint16_t connIntervalX125() {
 
 uint16_t notifyFail() { return notify_fail; }
 
-bool sendData(const icd::DataPkt& pkt) {
+void queueData(const icd::DataPkt& pkt) {
+    if (tx_count == kTxLen) {   // drop the new packet; the PC sees the hole in seq
+        ++notify_fail;
+        return;
+    }
+    tx[(tx_head + tx_count) % kTxLen] = pkt;
+    ++tx_count;
+}
+
+void pumpData(void (*on_sent)(uint32_t seq0, uint8_t n)) {
     const uint16_t h = conn_hdl;
-    if (h == BLE_CONN_HANDLE_INVALID || !chr_data->notifyEnabled(h)) return false;
-    if (chr_data->notify(h, &pkt, sizeof(pkt))) return true;
-    ++notify_fail;
-    return false;
+    if (h == BLE_CONN_HANDLE_INVALID || !chr_data->notifyEnabled(h)) {
+        tx_count = 0;   // not sent: a new connection starts with current samples (§8, the gap covers these)
+        return;
+    }
+    while (tx_count > 0) {
+        const icd::DataPkt& p = tx[tx_head];
+        const uint32_t st = hvx(chr_data, h, &p, sizeof(p));
+        if (st == NRF_ERROR_RESOURCES) return;   // queue full, try again later
+        if (st == NRF_SUCCESS) on_sent(p.seq0, p.n);
+        else ++notify_fail;
+        tx_head = (uint8_t)((tx_head + 1) % kTxLen);
+        --tx_count;
+    }
 }
 
 void sendStatus(const icd::StatusPkt& st) {
     chr_status->write(&st, sizeof(st));   // Read value
     const uint16_t h = conn_hdl;
-    if (h != BLE_CONN_HANDLE_INVALID && chr_status->notifyEnabled(h)) chr_status->notify(h, &st, sizeof(st));
+    if (h != BLE_CONN_HANDLE_INVALID && chr_status->notifyEnabled(h)) hvx(chr_status, h, &st, sizeof(st));
 }
 
 }  // namespace ble

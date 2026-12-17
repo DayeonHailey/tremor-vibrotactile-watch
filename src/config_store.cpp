@@ -10,7 +10,6 @@ using namespace Adafruit_LittleFS_Namespace;
 static const char kParamsPath[] = "/params.bin";
 static const char kParamsTmp[]  = "/params.tmp";
 static const char kTrialPath[]  = "/trial.bin";
-static const char kTrialTmp[]   = "/trial.tmp";
 
 static bool writeAtomic(const char* path, const char* tmp, const uint8_t* data, size_t len) {
     if (InternalFS.exists(tmp)) InternalFS.remove(tmp);
@@ -67,7 +66,14 @@ bool ConfigStore::saveTrial(const TrialRecord& r) {
     if (!ok_) return false;
     uint8_t buf[cfgfile::kTrialLen];
     cfgfile::encodeTrial(r, buf);
-    return writeAtomic(kTrialPath, kTrialTmp, buf, sizeof(buf));
+    // No temporary file + rename here: there is no old record worth keeping, and a half-written one fails the
+    // CRC, i.e. the trial never started. Skipping the rename saves flash erases while loop() is blocked.
+    if (InternalFS.exists(kTrialPath) && !InternalFS.remove(kTrialPath)) return false;
+    File f = InternalFS.open(kTrialPath, FILE_O_WRITE);
+    if (!f) return false;
+    const size_t n = f.write(buf, sizeof(buf));
+    f.close();
+    return n == sizeof(buf);
 }
 
 bool ConfigStore::clearTrial() {

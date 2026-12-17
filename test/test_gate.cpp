@@ -185,7 +185,7 @@ void testFilter() {
 void testLatency() {
     const float f0s[] = {4, 5, 6, 8, 10};
     const int seeds = 100;
-    std::vector<double> all;
+    std::vector<double> all, all_batched;
     for (int fi = 0; fi < 5; ++fi) {
         const float f0 = f0s[fi];
         const float amp = (float)(1.5 * kTheta / bandGain(f0));
@@ -218,6 +218,9 @@ void testLatency() {
             lat.push_back(first_on < 0 ? INFINITY : (first_on - on) / kFs);
             if (first_off >= 0) off.push_back((first_off - stop) / kFs);
             all.push_back(lat.back());
+            // T2b: the watch handles samples in FIFO batches of 4, so the decision waits for the batch to fill.
+            // The batch phase relative to the tremor onset is arbitrary; use all four.
+            for (int ph = 0; ph < 4; ++ph) all_batched.push_back(lat.back() + ((first_on + ph) % 4) / kFs);
         }
         const double p95 = percentile(lat, 0.95);
         report(p95 <= 0.75 && pre_on == 0, "T2", "f0=%4.1f Hz onset p50=%.3f p95=%.3f max=%.3f s | offset p50=%.3f p95=%.3f s | early false ON %d/%d",
@@ -227,6 +230,8 @@ void testLatency() {
                     percentile(st_lat[1], 0.95), percentile(st_lat[2], 0.95));
     }
     report(percentile(all, 0.95) <= 0.75, "T2", "overall onset p95=%.3f s (target ≤ 0.75)", percentile(all, 0.95));
+    report(percentile(all_batched, 0.95) <= 0.75, "T2b", "onset with 4-sample FIFO batches p95=%.3f max=%.3f s (target ≤ 0.75)",
+           percentile(all_batched, 0.95), percentile(all_batched, 1.0));
 }
 
 // --- Common: run for a fixed time and collect bit statistics ---------------------

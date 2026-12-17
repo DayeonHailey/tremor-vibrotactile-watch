@@ -34,7 +34,10 @@ struct ImuStats {
 };
 
 bool imuInit();                 // false on failure (may be called again)
-bool imuPoll(ImuBatch* out);    // true if a batch was read. Call repeatedly from loop until false
+// true if a batch was read. Never waits for I2C: FIFO status and data are read by DMA, and a call that finds a
+// transfer still running returns false. Call from every loop pass, repeatedly until false.
+// worked (optional): false if the call only found nothing to do (for cycle profiling).
+bool imuPoll(ImuBatch* out, bool* worked = nullptr);
 uint32_t imuNextSeq();          // seq for the next sample
 const ImuStats& imuStats();
 

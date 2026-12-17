@@ -11,6 +11,8 @@
 #include "config_store.h"
 #include "icd.h"
 #include "ble_link.h"
+#include "backup_log.h"
+#include "qspi_flash.h"
 
 // Serial commands (line based; replies start with '#' to separate them from CSV):
 // Each command calls the same Device::cmd* function as the BLE Ctrl path; the reply shows the RespStatus.
@@ -21,12 +23,19 @@
 //   v<ms>           test pulse (100–2000 ms, not during a trial)
 //   ?               print parameters and CSV header
 //   c               start cycle profiling (prints per-stage min/avg/max after 10k samples, §8)
-//   s               print IMU/FIFO/BLE counters (seq, overrun, I2C errors, MTU, ...)
+//   s               print IMU/FIFO/BLE/log counters (seq, overrun, I2C errors, MTU, ...)
+//   LOGDUMP         print the backup log as CSV, ends with #END (not during a trial; sample CSV is paused)
+//   LOGINFO         used/free space and number of segments
+//   LOGERASE        erase the backup log (takes a while; s or LOG_BUSY in Status shows when it is done)
 //
 // t_us in the CSV appears only on the last sample row of each FIFO batch (same meaning as the BLE Data packet, BLE_SPEC §3).
 
 static Device dev;
 static ConfigStore store;
+static QspiFlash qspi;
+static BackupLog blog;
+static constexpr uint32_t kQspiRetryMs = 1000;
+static uint32_t qspi_retry_ms = 0;
 
 // Error code (BLE_SPEC §7 err_code). Init failures do not halt; retried every 1 s.
 static constexpr uint8_t kErrNone = icd::ERR_NONE;
@@ -54,9 +63,11 @@ struct ProfileStat {
     uint64_t sum;
 };
 static ProfileStat prof[kProfSlots];
-static ProfileStat prof_batch;   // FIFO check/read + 4-sample processing (gate, haptics), excluding CSV
+static ProfileStat prof_batch;   // CPU time of FIFO handling + 4-sample processing (gate, haptics), excluding
+                                 // CSV and the time the DMA transfer runs on its own
 static uint32_t prof_batch_n = 0;
 static uint32_t prof_left = 0;
+static uint32_t prof_imu_cyc = 0;   // spent in imuPoll for the batch being read
 static uint16_t prof_overrun0 = 0;
 
 static uint32_t dwtCycles() { return DWT->CYCCNT; }
@@ -69,6 +80,7 @@ static void profileStart() {
     prof_batch = ProfileStat{UINT32_MAX, 0, 0};
     prof_overrun0 = imuStats().fifo_overrun;
     prof_batch_n = 0;
+    prof_imu_cyc = 0;
     prof_left = kProfileSamples;   // multiple of 4 → ends on a batch boundary
     dev.gate().setCycleCounter(dwtCycles);
 }
@@ -267,13 +279,52 @@ static void printStats() {
     Serial.print(" flags=");                Serial.print(dev.flags());
     Serial.print(" gap=");                  Serial.print(dev.gapStart());
     Serial.print("..");                     Serial.println(dev.gapEnd());
+    Serial.print("# log mounted=");         Serial.print(blog.mounted() ? 1 : 0);
+    Serial.print(" jedec=0x");              Serial.print(qspi.jedecId(), HEX);
+    Serial.print(" active=");               Serial.print(blog.active() ? 1 : 0);
+    Serial.print(" busy=");                 Serial.print(blog.busy() ? 1 : 0);
+    Serial.print(" failed=");               Serial.print(blog.failed() ? 1 : 0);
+    Serial.print(" used_kb=");              Serial.print(blog.usedKb());
+    Serial.print(" free_kb=");              Serial.print(blog.freeKb());
+    Serial.print(" segments=");             Serial.print(blog.segments());
+    Serial.print(" write_err=");            Serial.print(blog.writeErrors());
+    Serial.print(" max_write_us=");         Serial.print(qspi.maxWriteUs());
+    Serial.print(" max_erase_us=");         Serial.print(qspi.maxSectorEraseUs());
+    Serial.print(" dropped_pages=");        Serial.print(blog.droppedPages());
+    Serial.print(" overwriting=");          Serial.println(blog.overwriting() ? 1 : 0);
 }
 
 // ---------------------------------------------------------------------------
 // Serial command parser
 // ---------------------------------------------------------------------------
+static void emitSerial(const char* text, size_t len) { Serial.write((const uint8_t*)text, len); }
+
+static void handleLogLine(const char* line) {
+    if (strcmp(line, "LOGDUMP") == 0) {
+        if (dev.state() == icd::STATE_TRIAL) reply(icd::RS_LOCKED_IN_TRIAL, line);
+        else if (!blog.mounted()) reply(icd::RS_FLASH_ERROR, line);
+        else if (!blog.dumpBegin(emitSerial)) reply(icd::RS_BUSY, line);
+    } else if (strcmp(line, "LOGINFO") == 0) {
+        icd::LogInfoPayload li = {};
+        const uint8_t st = dev.cmdLogInfo(&li);
+        reply(st, line);
+        if (st != icd::RS_OK) return;
+        Serial.print("# log used_kb=");     Serial.print(li.used_kb);
+        Serial.print(" free_kb=");          Serial.print(li.free_kb);
+        Serial.print(" segments=");         Serial.println(li.n_segments);
+    } else if (strcmp(line, "LOGERASE") == 0) {
+        reply(dev.cmdLogErase(millis()), line);
+    } else {
+        reply(icd::RS_UNKNOWN_CMD, line);
+    }
+}
+
 static void handleLine(char* line) {
     uint32_t v = 0;
+    if (line[0] == 'L') {
+        handleLogLine(line);
+        return;
+    }
     switch (line[0]) {
         case 'm':
             reply(parseUint(line + 1, 255, &v) ? dev.cmdSetMode((uint8_t)v) : icd::RS_BAD_LEN, line);
@@ -406,6 +457,33 @@ static void restoreFromFlash() {
     }
 }
 
+// The first try runs before restoreFromFlash so that a resumed trial is logged from its first sample.
+// Retried every 1 s: after a reset the chip may still be finishing an erase.
+static void mountLog() {
+    qspi_retry_ms = millis();
+    if (!qspi.begin() || !blog.mount(&qspi)) return;
+    Serial.print("# backup log: jedec=0x");
+    Serial.print(qspi.jedecId(), HEX);
+    Serial.print(" used_kb=");
+    Serial.print(blog.usedKb());
+    Serial.print(" segments=");
+    Serial.println(blog.segments());
+}
+
+static void serviceLog() {
+    if (!blog.mounted()) {
+        if (millis() - qspi_retry_ms >= kQspiRetryMs) mountLog();
+        return;
+    }
+    const bool was_busy = blog.busy();
+    blog.service(millis());
+    if (blog.dumping()) {
+        if (!Serial) blog.dumpAbort();   // port closed
+        else blog.dumpStep(emitSerial);
+    }
+    if (was_busy && !blog.busy()) dev.markStatusDirty();   // tell the PC that LOG_BUSY is over
+}
+
 void setup() {
     powerLedInit();
     // Do not wait for Serial so the device also runs on battery without USB
@@ -430,25 +508,31 @@ void setup() {
     info.odr_hz = kImuOdrHz;
     info.n_per_pkt = icd::kSamplesPerPkt;
     dev.setInfo(info);
+    mountLog();
+    if (!blog.mounted()) Serial.println("# QSPI flash not ready, retrying every 1 s");
+    dev.setLog(&blog);
     restoreFromFlash();
     ble::begin(device_id);
 
-    Serial.println("# Tremor watch FW (spec v1.1, BLE_SPEC S3: commands + state machine)");
+    Serial.println("# Tremor watch FW (spec v1.1, BLE_SPEC S5: backup log)");
     printParams();
 }
 
 // ---------------------------------------------------------------------------
-// BLE glue (BLE_SPEC S3). State and command logic live in Device.
+// BLE glue. State and command logic live in Device.
 // ---------------------------------------------------------------------------
 static bool mtuOk() { return ble::mtu() >= icd::kMinMtu; }
 
 static uint8_t bleErrCode() {
     if (err_code != kErrNone) return err_code;
     if (ble::connected() && !mtuOk() && millis() - connected_ms >= kMtuGraceMs) return icd::ERR_MTU_LOW;
+    if (!blog.mounted() || blog.failed()) return icd::ERR_QSPI;   // last: does not stop an experiment
     return icd::ERR_NONE;
 }
 
-static void sendDataPacket(const ImuBatch& b, const uint8_t* bits, const GateOutput& g_last) {
+static void onDataSent(uint32_t seq0, uint8_t n) { dev.onDataSent(seq0, n); }
+
+static void sendDataPacket(const ImuBatch& b, const icd::DataSample* s, const GateOutput& g_last) {
     if (!dev.shouldSendData()) return;
     icd::DataPkt p;
     p.pkt_type = icd::kPktTypeData;
@@ -460,19 +544,14 @@ static void sendDataPacket(const ImuBatch& b, const uint8_t* bits, const GateOut
     p.cfg_ver = dev.cfgVer();
     p.trial_id = dev.trialId();
     p.flags = dev.flags();
-    for (int i = 0; i < icd::kSamplesPerPkt; ++i) {
-        for (int k = 0; k < 3; ++k) {
-            p.s[i].g[k] = b.s[i].g[k];
-            p.s[i].a[k] = b.s[i].a[k];
-        }
-        p.s[i].bits = bits[i];
-    }
+    memcpy(p.s, s, sizeof(p.s));
     p.feat[0] = icd::scaleSat(g_last.A, icd::kScaleA);
     p.feat[1] = icd::scaleSat(g_last.C, icd::kScaleC);
     p.feat[2] = icd::scaleSat(g_last.r, icd::kScaleR);
     p.feat[3] = icd::scaleSat(g_last.D, icd::kScaleD);
     p.feat[4] = icd::scaleSat(g_last.f_acf, icd::kScaleFacf);
-    if (ble::sendData(p)) dev.onDataSent(p.seq0, p.n);
+    ble::queueData(p);
+    ble::pumpData(onDataSent);
 }
 
 static void sendStatus() {
@@ -485,7 +564,7 @@ static void sendStatus() {
     st.flags = dev.flags();
     st.err_code = bleErrCode();
     st.battery_mv = 0;    // S6
-    st.log_free_kb = 0;   // S5
+    st.log_free_kb = blog.freeKb();
     st.seq_now = imuNextSeq();
     st.gap_seq_start = dev.gapStart();
     st.gap_seq_end = dev.gapEnd();
@@ -510,6 +589,7 @@ static void serviceBle() {
     if (c && !was_connected) connected_ms = millis();
     was_connected = c;
     dev.updateLink({c, ble::dataSubscribed(), mtuOk(), imuNextSeq()});
+    ble::pumpData(onDataSent);
 
     ble::CtrlMsg m;
     while (ble::popCtrl(&m)) handleCtrl(m);
@@ -522,29 +602,34 @@ static void serviceBle() {
     }
 }
 
-// profiling: this batch is measured (cyc0 = CYCCNT just before imuPoll, includes FIFO read)
-static void processBatch(const ImuBatch& b, bool profiling, uint32_t cyc0) {
+// profiling: this batch is measured (cyc_imu = CPU cycles spent in imuPoll for it)
+static void processBatch(const ImuBatch& b, bool profiling, uint32_t cyc_imu) {
+    const uint32_t cyc0 = profiling ? dwtCycles() : 0;
     if (b.discontinuity) dev.gate().reset();   // samples were interrupted by overrun or re-init
 
     GateOutput g[kSamplesPerBatch];
-    uint8_t bits[kSamplesPerBatch];
+    icd::DataSample out[kSamplesPerBatch];   // as sent over BLE and written to the backup log
     for (int i = 0; i < kSamplesPerBatch; ++i) {
         const ImuRaw& s = b.s[i];
         g[i] = dev.gate().update(Vec3{imuGyroDps(s.g[0]), imuGyroDps(s.g[1]), imuGyroDps(s.g[2])});
         if (prof_left > 0) profileAccumulate();
         // Vibration only in TRIAL (or during a TEST_PULSE outside a trial)
         Haptic_Drive(dev.motorOn(g[i], millis()));
-        bits[i] = g[i].bits;
-        if (Haptic_IsActive()) bits[i] |= GateBit::VIB_ON;
+        memcpy(out[i].g, s.g, sizeof(out[i].g));
+        memcpy(out[i].a, s.a, sizeof(out[i].a));
+        out[i].bits = g[i].bits;
+        if (Haptic_IsActive()) out[i].bits |= GateBit::VIB_ON;
     }
-    if (profiling) profileBatch(dwtCycles() - cyc0);
+    if (profiling) profileBatch(cyc_imu + (dwtCycles() - cyc0));
 
-    sendDataPacket(b, bits, g[kSamplesPerBatch - 1]);
+    if (dev.state() == icd::STATE_TRIAL) blog.add(out, b.seq0, b.t_us);
+    sendDataPacket(b, out, g[kSamplesPerBatch - 1]);
 
-    if (prof_left == 0) {   // CSV is off while profiling (Serial output would skew timing)
+    // CSV is off while profiling (Serial output would skew timing) and during a log dump
+    if (prof_left == 0 && !blog.dumping()) {
         for (int i = 0; i < kSamplesPerBatch; ++i) {
             const bool last = (i == kSamplesPerBatch - 1);
-            printCsv(b.seq0 + i, last, b.t_us, b.s[i], g[i], bits[i]);
+            printCsv(b.seq0 + i, last, b.t_us, b.s[i], g[i], out[i].bits);
         }
     }
 }
@@ -553,6 +638,7 @@ void loop() {
     powerLedUpdate();
     pollSerial();
     serviceBle();
+    serviceLog();
 
     if (err_code == kErrImuInit) {
         Haptic_Drive(false);
@@ -567,7 +653,12 @@ void loop() {
     for (;;) {
         const bool profiling = prof_left > 0;
         const uint32_t cyc0 = profiling ? dwtCycles() : 0;
-        if (!imuPoll(&b)) break;
-        processBatch(b, profiling, cyc0);
+        bool worked = false;
+        const bool got = imuPoll(&b, &worked);
+        // A batch takes several polls; those that only find the DMA still running are idle time
+        if (profiling && worked) prof_imu_cyc += dwtCycles() - cyc0;
+        if (!got) break;
+        processBatch(b, profiling, prof_imu_cyc);
+        prof_imu_cyc = 0;
     }
 }

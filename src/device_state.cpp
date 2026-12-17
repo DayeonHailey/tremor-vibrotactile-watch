@@ -15,7 +15,12 @@ void Device::updateLink(const Link& l) {
             // Trial continues (vibration, gate, logging). Remember where delivery stopped.
             if (!gap_open_) {
                 gap_open_ = true;
-                gap_start_ = sent_any_ ? last_sent_end_ : l.seq_next;
+                gap_start_ = l.seq_next;
+                if (sent_any_) {
+                    // Signed differences: last_sent_end_ may predate the trial
+                    const int32_t sent = (int32_t)(last_sent_end_ - trial_seq0_) - (int32_t)kMaxInFlightSamples;
+                    gap_start_ = trial_seq0_ + (sent > 0 ? (uint32_t)sent : 0u);
+                }
                 gap_end_ = gap_start_;
             }
         } else {
@@ -45,7 +50,11 @@ uint8_t Device::flags() const {
     if (gap_pending_) f |= FLAG_GAP_PENDING;
     if (cfgValid()) f |= FLAG_CFG_VALID;
     if (rebooted_in_trial_) f |= FLAG_REBOOTED_IN_TRIAL;
-    // LOG_ACTIVE / LOG_NEAR_FULL: S5
+    if (log_) {
+        if (log_->active()) f |= FLAG_LOG_ACTIVE;
+        if (log_->nearFull()) f |= FLAG_LOG_NEAR_FULL;
+        if (log_->busy()) f |= FLAG_LOG_BUSY;
+    }
     return f;
 }
 
@@ -139,6 +148,8 @@ bool Device::resumeTrial(const TrialRecord& r) {
     // seq restarted at 0 on boot and nothing has been delivered since: the gap runs from 0 until re-subscribe
     gap_open_ = true;
     gap_start_ = gap_end_ = 0;
+    trial_seq0_ = 0;
+    if (log_) log_->startSegment(session_id_, trial_id_, mode(), cfg_ver_, logfmt::REASON_REBOOT);
     status_dirty_ = true;
     return true;
 }
@@ -162,12 +173,16 @@ uint8_t Device::cmdTrialStart(uint8_t trial_id) {
     if (trial_) return RS_LOCKED_IN_TRIAL;
     if (trial_id < kTrialIdMin) return RS_OUT_OF_RANGE;
     if (hctrl_.mode() == CondMode::ADAPTIVE && !cfgValid()) return RS_NOT_CONFIGURED;
-    // S5: reject with RS_BUSY if the backup log is full; start a log segment.
+    // Log being erased or dumped. A full log overwrites its oldest data, and a missing flash chip does not
+    // block trials either (err_code = QSPI).
+    if (log_ && log_->busy()) return RS_BUSY;
     // Without the record a reboot could not resume this trial, so do not start it.
     if (store_ && !store_->saveTrial(TrialRecord{session_id_, trial_id, mode()})) return RS_FLASH_ERROR;
     trial_ = true;
     trial_id_ = trial_id;
+    trial_seq0_ = link_.seq_next;
     pulse_on_ = false;
+    if (log_) log_->startSegment(session_id_, trial_id_, mode(), cfg_ver_, logfmt::REASON_START);
     hctrl_.setTrialActive(true);
     status_dirty_ = true;
     return RS_OK;
@@ -175,7 +190,6 @@ uint8_t Device::cmdTrialStart(uint8_t trial_id) {
 
 uint8_t Device::cmdTrialEnd(uint8_t trial_id) {
     if (!trial_ || trial_id != trial_id_) return RS_OUT_OF_RANGE;
-    // S5: close the log segment.
     // The trial ends (motor stops) even if the record cannot be deleted; FLASH_ERROR tells the PC that a
     // reboot would resume it.
     trial_ = false;
@@ -183,6 +197,7 @@ uint8_t Device::cmdTrialEnd(uint8_t trial_id) {
     rebooted_in_trial_ = false;
     hctrl_.setTrialActive(false);
     status_dirty_ = true;
+    if (log_) log_->endSegment();
     if (store_ && !store_->clearTrial()) return RS_FLASH_ERROR;
     return RS_OK;
 }
@@ -206,6 +221,23 @@ uint8_t Device::cmdTestPulse(uint16_t ms, uint32_t now_ms) {
 
 uint8_t Device::cmdGateReset() {
     gate_.reset();
+    return RS_OK;
+}
+
+uint8_t Device::cmdLogInfo(LogInfoPayload* out) const {
+    if (!log_ || !log_->mounted()) return RS_FLASH_ERROR;
+    out->used_kb = log_->usedKb();
+    out->free_kb = log_->freeKb();
+    out->n_segments = log_->segments();
+    return RS_OK;
+}
+
+uint8_t Device::cmdLogErase(uint32_t now_ms) {
+    if (trial_) return RS_LOCKED_IN_TRIAL;
+    if (!log_ || !log_->mounted()) return RS_FLASH_ERROR;
+    if (log_->busy()) return RS_BUSY;
+    if (!log_->startErase(now_ms)) return RS_FLASH_ERROR;
+    status_dirty_ = true;
     return RS_OK;
 }
 
@@ -288,7 +320,21 @@ uint8_t Device::dispatch(const uint8_t* req, size_t len, uint8_t* payload, uint8
             if (n != 0) return RS_BAD_LEN;
             return cmdGateReset();
 
-        // CMD_LOG_INFO / CMD_LOG_ERASE: S5 (backup log)
+        case CMD_LOG_INFO: {
+            if (n != 0) return RS_BAD_LEN;
+            LogInfoPayload li;
+            const uint8_t st = cmdLogInfo(&li);
+            if (st == RS_OK) {
+                memcpy(payload, &li, sizeof(li));
+                *payload_len = sizeof(li);
+            }
+            return st;
+        }
+
+        case CMD_LOG_ERASE:
+            if (n != 0) return RS_BAD_LEN;
+            return cmdLogErase(now_ms);
+
         default:
             return RS_UNKNOWN_CMD;
     }

@@ -1,7 +1,7 @@
 #ifndef ICD_H
 #define ICD_H
 
-// Tremor watch BLE ICD v1.0 (BLE_SPEC §4–§7). Shared reference for firmware and tools/icd.py.
+// Tremor watch BLE ICD v1.1 (BLE_SPEC §4–§7). Shared reference for firmware and tools/icd.py.
 // If you change a value here, update tools/icd.py too; bump kIcdVersion on incompatible changes.
 // All multi-byte fields are little-endian (nRF52 native).
 // Platform-independent: no Arduino headers.
@@ -11,7 +11,7 @@
 namespace icd {
 
 // ICD version (upper 4 bits major, lower 4 bits minor). Bumping the major version also changes the UUID prefix.
-constexpr uint8_t kIcdVersion = 0x10;   // 1.0
+constexpr uint8_t kIcdVersion = 0x11;   // 1.1: FLAG_LOG_BUSY, LOG_INFO, LOG_ERASE
 
 // --- UUID (§4) ---
 // Base 7E1A____-5C3B-4D2E-9F61-8A2B3C4D5E6F. Byte array is LSB first (SoftDevice format).
@@ -43,9 +43,10 @@ enum State : uint8_t { STATE_IDLE = 0, STATE_STREAMING = 1, STATE_TRIAL = 2 };
 // Data/Status flags
 constexpr uint8_t FLAG_GAP_PENDING       = 1u << 0;
 constexpr uint8_t FLAG_LOG_ACTIVE        = 1u << 1;
-constexpr uint8_t FLAG_LOG_NEAR_FULL     = 1u << 2;
+constexpr uint8_t FLAG_LOG_NEAR_FULL     = 1u << 2;   // < 10% free before the oldest data is overwritten (also set while overwriting)
 constexpr uint8_t FLAG_CFG_VALID         = 1u << 3;
 constexpr uint8_t FLAG_REBOOTED_IN_TRIAL = 1u << 4;
+constexpr uint8_t FLAG_LOG_BUSY          = 1u << 5;   // erase or USB dump running (§6 LOG_ERASE, §10)
 
 // Status err_code (§7)
 enum ErrCode : uint8_t {
@@ -55,6 +56,7 @@ enum ErrCode : uint8_t {
 // --- Data packet (§5) ---
 constexpr uint8_t kPktTypeData = 0x01;
 constexpr uint8_t kSamplesPerPkt = 4;
+constexpr uint8_t kHvnQueueLen = 10;   // SoftDevice notify queue (firmware-side only, not part of the ICD)
 
 struct __attribute__((packed)) DataSample {
     int16_t g[3];   // gyro raw LSB
@@ -165,6 +167,13 @@ struct __attribute__((packed)) GetParamsPayload {
 };
 static_assert(kRespHeader + sizeof(GetParamsPayload) <= kRespMaxLen, "Resp exceeds max length");
 static_assert(2 + sizeof(ParamsWire) <= kCtrlMaxLen, "Ctrl exceeds max length");
+
+struct __attribute__((packed)) LogInfoPayload {
+    uint16_t used_kb;
+    uint16_t free_kb;
+    uint8_t  n_segments;   // saturates at 255
+};
+static_assert(sizeof(LogInfoPayload) == 5, "LogInfoPayload 5 B");
 
 constexpr uint8_t  kTrialIdMin = 1;
 constexpr uint16_t kTestPulseMinMs = 100;

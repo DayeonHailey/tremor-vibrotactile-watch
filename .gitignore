@@ -15,4 +15,7 @@ tools/*.py
 test/test_device
 test/test_device.cpp
 test/test_device.exe
+test/test_log
+test/test_log.cpp
 sessions/
+notes/

@@ -73,11 +73,90 @@ static bool rd(uint8_t reg, uint8_t* buf, uint8_t n) {
     return true;
 }
 
+// --- DMA register read (TWIM1 directly) ---
+// Wire busy-waits for the whole transfer (~1.25 ms per batch, most of the T10b time). Here the write of the
+// register address, the repeated start, the read and the stop are chained by SHORTS, and the CPU only starts
+// the transfer and collects the result. Wire1 stays usable for everything else while no transfer is running.
+static NRF_TWIM_Type* const twim = NRF_TWIM1;
+static constexpr uint32_t kXferTimeoutUs = 5000;   // a 48 B read takes ~1.2 ms at 400 kHz
+
+enum class Xfer : uint8_t { PENDING, OK, FAILED };
+
+static uint8_t  xfer_reg;                // DMA buffers must be in RAM
+static uint8_t  xfer_buf[kBatchBytes];
+static uint8_t  xfer_len = 0;
+static uint32_t xfer_t0 = 0;
+static bool     xfer_error = false;
+
+// Wire polls these events and would take a stale one for its own
+static void xferClearEvents() {
+    twim->EVENTS_STOPPED = 0;
+    twim->EVENTS_ERROR = 0;
+    twim->EVENTS_SUSPENDED = 0;
+    twim->EVENTS_RXSTARTED = 0;
+    twim->EVENTS_TXSTARTED = 0;
+    twim->EVENTS_LASTRX = 0;
+    twim->EVENTS_LASTTX = 0;
+    (void)twim->EVENTS_LASTTX;
+}
+
+static void xferStart(uint8_t reg, uint8_t n) {
+    xfer_reg = reg;
+    xfer_len = n;
+    xfer_error = false;
+    xferClearEvents();
+    twim->ERRORSRC = twim->ERRORSRC;     // write 1 to clear
+    twim->ADDRESS = kImuI2cAddr;
+    twim->TXD.PTR = (uint32_t)&xfer_reg;
+    twim->TXD.MAXCNT = 1;
+    twim->RXD.PTR = (uint32_t)xfer_buf;
+    twim->RXD.MAXCNT = n;
+    twim->SHORTS = TWIM_SHORTS_LASTTX_STARTRX_Msk | TWIM_SHORTS_LASTRX_STOP_Msk;
+    __DMB();
+    xfer_t0 = timebase_us();
+    twim->TASKS_RESUME = 1;
+    twim->TASKS_STARTTX = 1;
+}
+
+static Xfer xferPoll() {
+    if (twim->EVENTS_ERROR && !xfer_error) {
+        xfer_error = true;               // NACK: the bus still has to be released
+        twim->TASKS_RESUME = 1;
+        twim->TASKS_STOP = 1;
+    }
+    const bool stopped = twim->EVENTS_STOPPED != 0;
+    if (!stopped) {
+        if (timebase_us() - xfer_t0 < kXferTimeoutUs) return Xfer::PENDING;
+        twim->ENABLE = TWIM_ENABLE_ENABLE_Disabled << TWIM_ENABLE_ENABLE_Pos;   // abort
+        twim->ENABLE = TWIM_ENABLE_ENABLE_Enabled << TWIM_ENABLE_ENABLE_Pos;
+    }
+    __DMB();
+    const bool ok = stopped && !xfer_error && twim->RXD.AMOUNT == xfer_len;
+    twim->SHORTS = 0;
+    twim->ERRORSRC = twim->ERRORSRC;
+    xferClearEvents();
+    return ok ? Xfer::OK : Xfer::FAILED;
+}
+
+// What imuPoll is waiting for, and what it already knows about the batch being read
+enum class Phase : uint8_t { IDLE, STATUS, DATA };
+static Phase    phase = Phase::IDLE;
+static uint32_t poll_irq = 0, poll_irq_t = 0;   // INT1 count and time when the status read started
+static uint32_t poll_now = 0;
+static bool     poll_fresh = false;
+static int      batch_words = 0;
+static uint32_t batch_t = 0;
+static bool     batch_exact = false;
+
 static bool fifoRestart() {
     return wr(kRegFifoCtrl5, kFifoBypass) && wr(kRegFifoCtrl5, kFifoContinuous);
 }
 
 bool imuInit() {
+    if (phase != Phase::IDLE) {          // let a running transfer finish before Wire1 is used
+        while (xferPoll() == Xfer::PENDING) {}
+        phase = Phase::IDLE;
+    }
     myIMU.settings.gyroRange       = kGyroRangeDps;
     myIMU.settings.gyroSampleRate  = kImuOdrHz;
     myIMU.settings.accelRange      = kAccelRangeG;
@@ -145,7 +224,8 @@ static bool discardWords(int n) {
     return true;
 }
 
-bool imuPoll(ImuBatch* out) {
+// Starts a status read if INT1 fired, more data is known to be waiting, or INT1 has been silent for too long
+static bool startStatusRead() {
     uint32_t c, t;
     do {
         c = irq_cnt;
@@ -153,18 +233,21 @@ bool imuPoll(ImuBatch* out) {
     } while (c != irq_cnt);
     const bool fresh = (c != seen_irq);
     const uint32_t now = timebase_us();
-
     if (!fresh && !more && (now - last_check_us) < kFallbackPollUs) return false;
     last_check_us = now;
+    poll_irq = c;
+    poll_irq_t = t;
+    poll_fresh = fresh;
+    poll_now = now;
+    xferStart(kRegFifoStatus, 4);
+    return true;
+}
 
-    uint8_t st[4];
-    if (!rd(kRegFifoStatus, st, sizeof(st))) {
-        ++stats.i2c_err;
-        return false;
-    }
+// Evaluates the FIFO status and fixes the batch time. true if a full batch is waiting.
+static bool handleStatus(const uint8_t st[4]) {
     if (st[1] & kStatus2Overrun) {
-        handleOverrun(now);
-        seen_irq = c;
+        handleOverrun(poll_now);
+        seen_irq = poll_irq;
         return false;
     }
     int words = ((st[1] & 0x0F) << 8) | st[0];
@@ -182,7 +265,7 @@ bool imuPoll(ImuBatch* out) {
     }
     if (words < kBatchWords) {
         more = false;
-        if (fresh) seen_irq = c;   // INT1 with no batch (e.g. right after realignment)
+        if (poll_fresh) seen_irq = poll_irq;   // INT1 with no batch (e.g. right after realignment)
         return false;
     }
 
@@ -191,36 +274,32 @@ bool imuPoll(ImuBatch* out) {
     // next batch to read, so an unconsumed INT1 time is this batch's time. When several batches pile up,
     // INT1 stays HIGH with no new edge, so extrapolate as previous batch + 4T.
     const uint32_t extrap = last_t + kSamplesPerBatch * kSamplePeriodUs;
-    uint32_t t_batch;
-    bool exact = false;
-    if (fresh) {
-        seen_irq = c;
+    batch_exact = false;
+    if (poll_fresh) {
+        seen_irq = poll_irq;
         // Discard an INT1 for the previous batch that we only see now because the ISR ran late
-        if (have_last_t && (int32_t)(t - extrap) < -(int32_t)(2 * kSamplePeriodUs)) {
+        if (have_last_t && (int32_t)(poll_irq_t - extrap) < -(int32_t)(2 * kSamplePeriodUs)) {
             ++stats.ts_stale_irq;
         } else {
-            t_batch = t;
-            exact = true;
+            batch_t = poll_irq_t;
+            batch_exact = true;
         }
     }
-    if (!exact) {
+    if (!batch_exact) {
         ++stats.ts_extrap;
         if (have_last_t) {
-            t_batch = extrap;
+            batch_t = extrap;
         } else {
             // No reference time: assume the newest sample ≈ now and count backwards
             const int samples = words / kWordsPerSample;
-            t_batch = now - (uint32_t)(samples - kSamplesPerBatch) * kSamplePeriodUs;
+            batch_t = poll_now - (uint32_t)(samples - kSamplesPerBatch) * kSamplePeriodUs;
         }
     }
+    batch_words = words;
+    return true;
+}
 
-    uint8_t b[kBatchBytes];
-    if (!rd(kRegFifoData, b, sizeof(b))) {
-        ++stats.i2c_err;
-        more = false;
-        discont = true;   // may have been partially read → realign by pattern on the next check
-        return false;
-    }
+static void handleData(const uint8_t* b, ImuBatch* out) {
     for (int i = 0; i < kSamplesPerBatch; ++i) {
         const uint8_t* p = b + i * kWordsPerSample * 2;
         ImuRaw& s = out->s[i];
@@ -233,14 +312,47 @@ bool imuPoll(ImuBatch* out) {
         if (clip) ++stats.gyro_clip;
     }
     out->seq0 = seq;
-    out->t_us = t_batch;
-    out->t_exact = exact;
+    out->t_us = batch_t;
+    out->t_exact = batch_exact;
     out->discontinuity = discont;
     seq += kSamplesPerBatch;
-    last_t = t_batch;
+    last_t = batch_t;
     have_last_t = true;
     discont = false;
-    more = (words - kBatchWords) >= kBatchWords;
-    stats.irq_count = c;
+    more = (batch_words - kBatchWords) >= kBatchWords;
+    stats.irq_count = poll_irq;
+}
+
+bool imuPoll(ImuBatch* out, bool* worked) {
+    if (worked) *worked = false;
+    if (phase == Phase::IDLE) {
+        if (!startStatusRead()) return false;
+        phase = Phase::STATUS;
+        if (worked) *worked = true;
+        return false;
+    }
+
+    const Xfer x = xferPoll();
+    if (x == Xfer::PENDING) return false;
+    if (worked) *worked = true;
+    const Phase done = phase;
+    phase = Phase::IDLE;
+
+    if (x == Xfer::FAILED) {
+        ++stats.i2c_err;
+        if (done == Phase::DATA) {
+            more = false;
+            discont = true;   // may have been partially read → realign by pattern on the next check
+        }
+        return false;
+    }
+    if (done == Phase::STATUS) {
+        if (handleStatus(xfer_buf)) {
+            xferStart(kRegFifoData, kBatchBytes);
+            phase = Phase::DATA;
+        }
+        return false;
+    }
+    handleData(xfer_buf, out);
     return true;
 }
