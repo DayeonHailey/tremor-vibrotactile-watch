@@ -54,7 +54,29 @@ static uint32_t connected_ms = 0;
 static constexpr uint32_t kImuRetryMs = 1000;
 static uint32_t imu_retry_ms = 0;
 
+static uint32_t csv_dropped = 0;   // live CSV lines dropped because USB was not being read
+
 static const char kCsvHeader[] = "seq,t_us,ax,ay,az,gx,gy,gz,bits,mode,A,C,r,D,f_acf,clip";
+
+// ---------------------------------------------------------------------------
+// Watchdog. If loop() stops coming back (e.g. a stuck I2C bus), the chip resets after kWdtTimeoutS and a running
+// trial resumes from /trial.bin (§8); the motor stops at the reset. The longest legitimate stall is an internal
+// flash write (~1.3 s). Paused while a debugger halts the CPU.
+// The watchdog keeps running through a soft reset (upload, bootloader); a watchdog or pin reset stops it.
+static constexpr uint32_t kWdtTimeoutS = 4;
+
+// The reset cause is not reported: the bootloader runs first and clears RESETREAS, and enabling the WDT
+// TIMEOUT interrupt to leave a mark reset the chip as soon as it fired (cause not found). A reset during a
+// trial still shows as REBOOTED_IN_TRIAL and as a reason-1 segment in the backup log.
+static void wdtStart() {
+    if (NRF_WDT->RUNSTATUS) return;   // already running (soft reset): its timeout cannot be changed
+    NRF_WDT->CONFIG = (WDT_CONFIG_SLEEP_Run << WDT_CONFIG_SLEEP_Pos) | (WDT_CONFIG_HALT_Pause << WDT_CONFIG_HALT_Pos);
+    NRF_WDT->CRV = kWdtTimeoutS * 32768;
+    NRF_WDT->RREN = WDT_RREN_RR0_Msk;
+    NRF_WDT->TASKS_START = 1;
+}
+
+static void wdtFeed() { NRF_WDT->RR[0] = WDT_RR_RR_Reload; }
 
 // ---------------------------------------------------------------------------
 // Cycle profiling (DWT CYCCNT)
@@ -211,6 +233,12 @@ static void printCsv(uint32_t seq, bool has_t, uint32_t t_us, const ImuRaw& s, c
     *p++ = clipped ? '1' : '0';
     *p++ = '\r';
     *p++ = '\n';
+    // Serial.write waits while the USB buffer is full, e.g. when a program holds the port open without
+    // reading. The live CSV is for monitoring only, so a line that does not fit is dropped instead.
+    if (Serial.availableForWrite() < p - buf) {
+        ++csv_dropped;
+        return;
+    }
     Serial.write((const uint8_t*)buf, p - buf);
 }
 
@@ -273,7 +301,9 @@ static void printStats() {
     Serial.print(" ts_extrap=");            Serial.print(s.ts_extrap);
     Serial.print(" ts_stale_irq=");         Serial.print(s.ts_stale_irq);
     Serial.print(" irq_count=");            Serial.print(s.irq_count);
-    Serial.print(" gyro_clip=");            Serial.println(s.gyro_clip);
+    Serial.print(" gyro_clip=");            Serial.print(s.gyro_clip);
+    Serial.print(" csv_dropped=");          Serial.print(csv_dropped);
+    Serial.print(" wdt=");                  Serial.println(NRF_WDT->RUNSTATUS ? 1 : 0);
     Serial.print("# power battery_mv=");    Serial.print(Battery_mV());
     Serial.print(" pct=");                  Serial.print(Battery_Percent());
     Serial.print(" charging=");             Serial.print(Battery_Charging() ? 1 : 0);
@@ -514,6 +544,7 @@ static void serviceLog() {
 }
 
 void setup() {
+    if (NRF_WDT->RUNSTATUS) wdtFeed();   // running since before a soft reset: keep it fed through setup
     ledInit();
     // Do not wait for Serial so the device also runs on battery without USB
     Serial.begin(kSerialBaud);
@@ -548,6 +579,7 @@ void setup() {
 
     Serial.println("# Tremor watch FW (spec v1.1, BLE_SPEC S6: battery, LED)");
     printParams();
+    wdtStart();
 }
 
 // ---------------------------------------------------------------------------
@@ -669,6 +701,7 @@ static void processBatch(const ImuBatch& b, bool profiling, uint32_t cyc_imu) {
 }
 
 void loop() {
+    wdtFeed();
     Battery_Update(millis());
     ble::setBattery(Battery_Percent());
     serviceDrv();
