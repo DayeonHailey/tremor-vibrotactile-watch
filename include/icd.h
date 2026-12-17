@@ -1,7 +1,7 @@
 #ifndef ICD_H
 #define ICD_H
 
-// Tremor watch BLE ICD v1.1 (BLE_SPEC §4–§7). Shared reference for firmware and tools/icd.py.
+// Tremor watch BLE ICD v1.2 (BLE_SPEC §4–§7). Shared reference for firmware and tools/icd.py.
 // If you change a value here, update tools/icd.py too; bump kIcdVersion on incompatible changes.
 // All multi-byte fields are little-endian (nRF52 native).
 // Platform-independent: no Arduino headers.
@@ -11,7 +11,7 @@
 namespace icd {
 
 // ICD version (upper 4 bits major, lower 4 bits minor). Bumping the major version also changes the UUID prefix.
-constexpr uint8_t kIcdVersion = 0x11;   // 1.1: FLAG_LOG_BUSY, LOG_INFO, LOG_ERASE
+constexpr uint8_t kIcdVersion = 0x12;   // 1.1: FLAG_LOG_BUSY; 1.2: FLAG_SIM_ACTIVE, SIM_SET
 
 // --- UUID (§4) ---
 // Base 7E1A____-5C3B-4D2E-9F61-8A2B3C4D5E6F. Byte array is LSB first (SoftDevice format).
@@ -47,6 +47,7 @@ constexpr uint8_t FLAG_LOG_NEAR_FULL     = 1u << 2;   // < 10% free before the o
 constexpr uint8_t FLAG_CFG_VALID         = 1u << 3;
 constexpr uint8_t FLAG_REBOOTED_IN_TRIAL = 1u << 4;
 constexpr uint8_t FLAG_LOG_BUSY          = 1u << 5;   // erase or USB dump running (§6 LOG_ERASE, §10)
+constexpr uint8_t FLAG_SIM_ACTIVE        = 1u << 6;   // simulated tremor is being added (sim firmware only)
 
 // Status err_code (§7)
 enum ErrCode : uint8_t {
@@ -118,6 +119,7 @@ enum Cmd : uint8_t {
     CMD_GATE_RESET  = 0x31,
     CMD_LOG_INFO    = 0x40,
     CMD_LOG_ERASE   = 0x41,
+    CMD_SIM_SET     = 0x50,   // sim firmware only; UNKNOWN_CMD in the experiment firmware
 };
 
 enum RespStatus : uint8_t {
@@ -174,6 +176,15 @@ struct __attribute__((packed)) LogInfoPayload {
     uint8_t  n_segments;   // saturates at 255
 };
 static_assert(sizeof(LogInfoPayload) == 5, "LogInfoPayload 5 B");
+
+// SIM_SET args (sim firmware only). rms_x100 = 0 turns the simulation off. off_ms = 0: continuous.
+struct __attribute__((packed)) SimSetArgs {
+    uint16_t f_x100;     // Hz × 100 (1–20 Hz)
+    uint16_t rms_x100;   // deg/s × 100 (0–300)
+    uint16_t on_ms;
+    uint16_t off_ms;
+};
+static_assert(sizeof(SimSetArgs) == 8, "SimSetArgs 8 B");
 
 constexpr uint8_t  kTrialIdMin = 1;
 constexpr uint16_t kTestPulseMinMs = 100;

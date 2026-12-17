@@ -1,6 +1,8 @@
-# For PlatformIO build_flags: prints the first 8 hex digits of git HEAD as -DBUILD_HASH.
+# For PlatformIO build_flags: prints the first 8 hex digits of git HEAD as -DBUILD_HASH, followed by any extra
+# arguments (build_flags = !python tools/build_hash.py -DSIM_MODE).
 # Sets bit 31 if there are uncommitted changes; the hash itself is 31 bits (distinguishable via GET_INFO build_hash).
 import subprocess
+import sys
 
 try:
     h = int(subprocess.check_output(["git", "rev-parse", "--short=8", "HEAD"],
@@ -11,4 +13,4 @@ try:
         h |= 0x80000000
 except Exception:
     h = 0
-print("-DBUILD_HASH=0x%08Xu" % h)
+print(" ".join(["-DBUILD_HASH=0x%08Xu" % h] + sys.argv[1:]))

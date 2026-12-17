@@ -14,6 +14,10 @@
 #include "backup_log.h"
 #include "qspi_flash.h"
 #include "battery.h"
+#ifdef SIM_MODE
+#include "sim.h"
+static SimGen sim;
+#endif
 
 // Serial commands (line based; replies start with '#' to separate them from CSV):
 // Each command calls the same Device::cmd* function as the BLE Ctrl path; the reply shows the RespStatus.
@@ -337,6 +341,74 @@ static void printStats() {
 // ---------------------------------------------------------------------------
 // Serial command parser
 // ---------------------------------------------------------------------------
+static uint8_t simFlag() {
+#ifdef SIM_MODE
+    return sim.active() ? icd::FLAG_SIM_ACTIVE : 0;
+#else
+    return 0;
+#endif
+}
+
+#ifdef SIM_MODE
+static void printSimStat(const char* name, const SimGen::Stat& s) {
+    Serial.print("#   ");
+    Serial.print(name);
+    Serial.print(" n=");
+    Serial.print(s.n);
+    Serial.print(" p50=");
+    Serial.print(s.p50, 3);
+    Serial.print(" p95=");
+    Serial.print(s.p95, 3);
+    Serial.print(" max=");
+    Serial.print(s.max, 3);
+    Serial.println(" s");
+}
+
+// SIM <Hz> <rms deg/s> [<on s> <off s>] · SIM 0 · SIMSTAT
+static void handleSimLine(char* line) {
+    if (strcmp(line, "SIMSTAT") == 0) {
+        Serial.print("# sim active=");
+        Serial.print(sim.active() ? 1 : 0);
+        Serial.print(" f=");
+        Serial.print(sim.f(), 2);
+        Serial.print(" rms=");
+        Serial.print(sim.rms(), 2);
+        Serial.print(" onsets=");
+        Serial.print(sim.onsets());
+        Serial.print(" missed=");
+        Serial.println(sim.missed());
+        printSimStat("onset->GATE_ON  ", sim.gateOn());
+        printSimStat("onset->motor on ", sim.motorOn());
+        printSimStat("end->GATE_OFF   ", sim.gateOff());
+        printSimStat("end->motor off  ", sim.motorOff());
+        return;
+    }
+    // strtof, not sscanf: newlib-nano's scanf has no %f
+    float v[4] = {0, 0, 0, 0};
+    int n = 0;
+    char* p = line + 3;
+    while (n < 4) {
+        char* end;
+        const float x = strtof(p, &end);
+        if (end == p) break;
+        v[n++] = x;
+        p = end;
+    }
+    while (*p == ' ') ++p;
+    if (*p != '\0') n = -1;   // trailing junk
+    bool ok;
+    if (n == 1 && v[0] == 0.0f) {
+        sim.off();
+        ok = true;
+    } else if (n == 2 || n == 4) {
+        ok = sim.set(v[0], v[1], (uint32_t)(v[2] * kFsHz + 0.5f), (uint32_t)(v[3] * kFsHz + 0.5f), imuNextSeq());
+    } else {
+        ok = false;
+    }
+    reply(ok ? icd::RS_OK : icd::RS_OUT_OF_RANGE, line);
+}
+#endif
+
 static void emitSerial(const char* text, size_t len) { Serial.write((const uint8_t*)text, len); }
 
 static void handleLogLine(const char* line) {
@@ -365,6 +437,12 @@ static void handleLine(char* line) {
         handleLogLine(line);
         return;
     }
+#ifdef SIM_MODE
+    if (strncmp(line, "SIM", 3) == 0) {
+        handleSimLine(line);
+        return;
+    }
+#endif
     switch (line[0]) {
         case 'm':
             reply(parseUint(line + 1, 255, &v) ? dev.cmdSetMode((uint8_t)v) : icd::RS_BAD_LEN, line);
@@ -446,8 +524,13 @@ static void ledInit() {
     digitalWrite(LED_BLUE, HIGH);
     // Boot indication: red blinks 3 times
     for (int i = 0; i < 3; i++) {
-        digitalWrite(LED_RED, LOW);  delay(150);
-        digitalWrite(LED_RED, HIGH); delay(150);
+#ifdef SIM_MODE
+        const int boot_led = LED_BLUE;   // sim firmware: blue instead of red
+#else
+        const int boot_led = LED_RED;
+#endif
+        digitalWrite(boot_led, LOW);  delay(150);
+        digitalWrite(boot_led, HIGH); delay(150);
     }
 }
 
@@ -608,7 +691,7 @@ static void sendDataPacket(const ImuBatch& b, const icd::DataSample* s, const Ga
     p.mode = dev.mode();
     p.cfg_ver = dev.cfgVer();
     p.trial_id = dev.trialId();
-    p.flags = dev.flags();
+    p.flags = dev.flags() | simFlag();
     memcpy(p.s, s, sizeof(p.s));
     p.feat[0] = icd::scaleSat(g_last.A, icd::kScaleA);
     p.feat[1] = icd::scaleSat(g_last.C, icd::kScaleC);
@@ -626,7 +709,7 @@ static void sendStatus() {
     st.mode = dev.mode();
     st.cfg_ver = dev.cfgVer();
     st.trial_id = dev.trialId();
-    st.flags = dev.flags();
+    st.flags = dev.flags() | simFlag();
     st.err_code = bleErrCode();
     st.battery_mv = Battery_mV();
     st.log_free_kb = blog.freeKb();
@@ -644,6 +727,21 @@ static void sendStatus() {
 }
 
 static void handleCtrl(const ble::CtrlMsg& m) {
+#ifdef SIM_MODE
+    if (m.len >= 2 && m.data[0] == icd::CMD_SIM_SET) {
+        icd::SimSetArgs a;
+        uint8_t st = icd::RS_BAD_LEN;
+        if (m.len == 2 + sizeof(a)) {
+            memcpy(&a, m.data + 2, sizeof(a));
+            st = sim.set(a.f_x100 / 100.0f, a.rms_x100 / 100.0f, (uint32_t)(a.on_ms * kFsHz / 1000.0f + 0.5f),
+                         (uint32_t)(a.off_ms * kFsHz / 1000.0f + 0.5f), imuNextSeq())
+                     ? icd::RS_OK
+                     : icd::RS_OUT_OF_RANGE;
+        }
+        ble::sendResp(m.data[1], m.data[0], st);
+        return;
+    }
+#endif
     uint8_t payload[icd::kRespMaxLen - icd::kRespHeader];
     uint8_t n = 0;
     const uint8_t st = dev.dispatch(m.data, m.len, payload, &n, millis());
@@ -676,7 +774,12 @@ static void processBatch(const ImuBatch& b, bool profiling, uint32_t cyc_imu) {
     GateOutput g[kSamplesPerBatch];
     icd::DataSample out[kSamplesPerBatch];   // as sent over BLE and written to the backup log
     for (int i = 0; i < kSamplesPerBatch; ++i) {
+#ifdef SIM_MODE
+        ImuRaw s = b.s[i];
+        sim.addTo(s.g, b.seq0 + i);
+#else
         const ImuRaw& s = b.s[i];
+#endif
         g[i] = dev.gate().update(Vec3{imuGyroDps(s.g[0]), imuGyroDps(s.g[1]), imuGyroDps(s.g[2])});
         if (prof_left > 0) profileAccumulate();
         // Vibration only in TRIAL (or during a TEST_PULSE outside a trial)
@@ -685,6 +788,10 @@ static void processBatch(const ImuBatch& b, bool profiling, uint32_t cyc_imu) {
         memcpy(out[i].a, s.a, sizeof(out[i].a));
         out[i].bits = g[i].bits;
         if (Haptic_IsActive()) out[i].bits |= GateBit::VIB_ON;
+#ifdef SIM_MODE
+        sim.observe(b.seq0 + i, out[i].bits, b.t_us - (uint32_t)(kSamplesPerBatch - 1 - i) * kSamplePeriodUs,
+                    timebase_us());
+#endif
     }
     if (profiling) profileBatch(cyc_imu + (dwtCycles() - cyc0));
 
@@ -695,7 +802,10 @@ static void processBatch(const ImuBatch& b, bool profiling, uint32_t cyc_imu) {
     if (prof_left == 0 && !blog.dumping()) {
         for (int i = 0; i < kSamplesPerBatch; ++i) {
             const bool last = (i == kSamplesPerBatch - 1);
-            printCsv(b.seq0 + i, last, b.t_us, b.s[i], g[i], out[i].bits);
+            ImuRaw r;   // as sent (includes the simulated tremor in the sim firmware)
+            memcpy(r.g, out[i].g, sizeof(r.g));
+            memcpy(r.a, out[i].a, sizeof(r.a));
+            printCsv(b.seq0 + i, last, b.t_us, r, g[i], out[i].bits);
         }
     }
 }

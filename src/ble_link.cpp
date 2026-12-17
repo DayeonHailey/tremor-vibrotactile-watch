@@ -51,7 +51,7 @@ static uint32_t hvx(BLECharacteristic* chr, uint16_t h, const void* data, uint16
     return sd_ble_gatts_hvx(h, &p);
 }
 
-static char dev_name[20];
+static char dev_name[24];
 static char fw_rev[16];
 
 void sendResp(uint8_t req_id, uint8_t cmd, uint8_t status, const void* payload, uint8_t len) {
@@ -140,7 +140,11 @@ static void setupChr(BLECharacteristic*& chr, const uint8_t uuid[16], uint8_t pr
 
 void begin(uint64_t device_id) {
     // Name: TremorWatch-XXXX (low 16 bits of the device ID)
+#ifdef SIM_MODE
+    snprintf(dev_name, sizeof(dev_name), "TremorWatch-%04X-SIM", (unsigned)(device_id & 0xFFFF));
+#else
     snprintf(dev_name, sizeof(dev_name), "TremorWatch-%04X", (unsigned)(device_id & 0xFFFF));
+#endif
     snprintf(fw_rev, sizeof(fw_rev), "%u.%u.%u", kFwVersion[0], kFwVersion[1], kFwVersion[2]);
 
     Bluefruit.configPrphConn(kMtuMax, kEventLenX125, kHvnQueue, BLE_GATTC_WRITE_CMD_TX_QUEUE_SIZE_DEFAULT);

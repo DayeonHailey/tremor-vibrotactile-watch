@@ -61,9 +61,12 @@ PlatformIO project (Arduino framework, board `xiaoblesense_adafruit`).
 | `device_state` | Device state machine (IDLE / STREAMING / TRIAL) and commands |
 | `ble_link`, `icd` | BLE service and interface definition |
 | `config_store` | Parameter storage in internal flash |
+| `battery` | Battery voltage and charge status |
+| `sim` | Simulated tremor for bench tests (`sim` build only) |
 | `backup_log`, `qspi_flash` | Backup log of trial data in the on-board QSPI flash, USB dump |
 
 ```bash
 pio run              # build
-pio run -t upload    # flash the board
+pio run -t upload    # flash the board (experiment firmware)
+pio run -e sim -t upload   # bench firmware with the tremor simulation (never for experiments)
 ```
