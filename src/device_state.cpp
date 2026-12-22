@@ -144,12 +144,13 @@ bool Device::resumeTrial(const TrialRecord& r) {
     hctrl_.setTrialActive(true);
     trial_ = true;
     trial_id_ = r.trial_id;
+    if (r.vib_level <= kVibLevelMax) vib_level_ = r.vib_level;
     rebooted_in_trial_ = true;
     // seq restarted at 0 on boot and nothing has been delivered since: the gap runs from 0 until re-subscribe
     gap_open_ = true;
     gap_start_ = gap_end_ = 0;
     trial_seq0_ = 0;
-    if (log_) log_->startSegment(session_id_, trial_id_, mode(), cfg_ver_, logfmt::REASON_REBOOT);
+    if (log_) log_->startSegment(session_id_, trial_id_, mode(), cfg_ver_, logfmt::REASON_REBOOT, vib_level_);
     status_dirty_ = true;
     return true;
 }
@@ -177,12 +178,12 @@ uint8_t Device::cmdTrialStart(uint8_t trial_id) {
     // block trials either (err_code = QSPI).
     if (log_ && log_->busy()) return RS_BUSY;
     // Without the record a reboot could not resume this trial, so do not start it.
-    if (store_ && !store_->saveTrial(TrialRecord{session_id_, trial_id, mode()})) return RS_FLASH_ERROR;
+    if (store_ && !store_->saveTrial(TrialRecord{session_id_, trial_id, mode(), vib_level_})) return RS_FLASH_ERROR;
     trial_ = true;
     trial_id_ = trial_id;
     trial_seq0_ = link_.seq_next;
     pulse_on_ = false;
-    if (log_) log_->startSegment(session_id_, trial_id_, mode(), cfg_ver_, logfmt::REASON_START);
+    if (log_) log_->startSegment(session_id_, trial_id_, mode(), cfg_ver_, logfmt::REASON_START, vib_level_);
     hctrl_.setTrialActive(true);
     status_dirty_ = true;
     return RS_OK;
@@ -221,6 +222,14 @@ uint8_t Device::cmdTestPulse(uint16_t ms, uint32_t now_ms) {
 
 uint8_t Device::cmdGateReset() {
     gate_.reset();
+    return RS_OK;
+}
+
+uint8_t Device::cmdSetVibLevel(uint8_t level) {
+    if (trial_) return RS_LOCKED_IN_TRIAL;   // part of the condition, like the mode
+    if (level > kVibLevelMax) return RS_OUT_OF_RANGE;
+    vib_level_ = level;
+    status_dirty_ = true;
     return RS_OK;
 }
 
@@ -319,6 +328,14 @@ uint8_t Device::dispatch(const uint8_t* req, size_t len, uint8_t* payload, uint8
         case CMD_GATE_RESET:
             if (n != 0) return RS_BAD_LEN;
             return cmdGateReset();
+
+        case CMD_SET_VIB_LEVEL: {
+            if (n != 1) return RS_BAD_LEN;
+            const uint8_t st = cmdSetVibLevel(a[0]);
+            payload[0] = vib_level_;
+            *payload_len = 1;
+            return st;
+        }
 
         case CMD_LOG_INFO: {
             if (n != 0) return RS_BAD_LEN;

@@ -68,7 +68,8 @@ struct __attribute__((packed)) SegmentHeader {
     uint8_t  trial_id, mode, cfg_ver, reason;
     uint32_t seq0;        // first sample of the segment
     uint32_t t_us;        // t_us of the first batch (its last sample, as in the Data packet)
-    uint8_t  reserved[12];
+    uint8_t  vib_level;   // motor level during the segment (0 in logs from before ICD 1.3)
+    uint8_t  reserved[11];
 };
 static_assert(sizeof(SegmentHeader) == 32, "SegmentHeader 32 B");
 
@@ -108,7 +109,8 @@ class BackupLog {
 
     // --- Trial ---
     // The header page is written with the first samples, so this never touches the flash.
-    void startSegment(uint32_t session_id, uint8_t trial_id, uint8_t mode, uint8_t cfg_ver, uint8_t reason);
+    void startSegment(uint32_t session_id, uint8_t trial_id, uint8_t mode, uint8_t cfg_ver, uint8_t reason,
+                      uint8_t vib_level = 0);
     void add(const icd::DataSample* s, uint32_t seq0, uint32_t t_us);   // one batch of kSamplesPerPkt
     void endSegment();                                                  // writes the partly filled page
 

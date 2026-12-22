@@ -26,6 +26,7 @@ static SimGen sim;
 //   r               reset gate
 //   t<id>           start trial <id> (1–255); t0 ends the current trial. m and p are rejected during a trial
 //   v<ms>           test pulse (100–2000 ms, not during a trial)
+//   b<0–127>        motor level (SET_VIB_LEVEL; not during a trial)
 //   ?               print parameters and CSV header
 //   c               start cycle profiling (prints per-stage min/avg/max after 10k samples, §8)
 //   s               print IMU/FIFO/BLE/log counters (seq, overrun, I2C errors, MTU, ...)
@@ -254,6 +255,8 @@ static void printParams() {
     Serial.print(dev.sessionId());
     Serial.print(" mode=");
     Serial.print(dev.mode());
+    Serial.print(" vib_level=");
+    Serial.print(dev.vibLevel());
     Serial.print(" state=");
     Serial.print(dev.state());
     Serial.print(" trial_id=");
@@ -461,6 +464,9 @@ static void handleLine(char* line) {
             if (st == icd::RS_OK) printParams();
             break;
         }
+        case 'b':   // motor level 0–127 (SET_VIB_LEVEL)
+            reply(parseUint(line + 1, 255, &v) ? dev.cmdSetVibLevel((uint8_t)v) : icd::RS_BAD_LEN, line);
+            break;
         case 'r':
             reply(dev.cmdGateReset(), line);
             break;
@@ -723,6 +729,7 @@ static void sendStatus() {
     st.gyro_clip = s.gyro_clip;
     st.conn_interval_x125 = ble::connIntervalX125();
     st.mtu = ble::mtu();
+    st.vib_level = dev.vibLevel();
     ble::sendStatus(st);
 }
 
@@ -780,6 +787,7 @@ static void processBatch(const ImuBatch& b, bool profiling, uint32_t cyc_imu) {
 #else
         const ImuRaw& s = b.s[i];
 #endif
+        Haptic_SetLevel(dev.vibLevel());
         g[i] = dev.gate().update(Vec3{imuGyroDps(s.g[0]), imuGyroDps(s.g[1]), imuGyroDps(s.g[2])});
         if (prof_left > 0) profileAccumulate();
         // Vibration only in TRIAL (or during a TEST_PULSE outside a trial)

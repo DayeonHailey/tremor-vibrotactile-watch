@@ -31,6 +31,7 @@ static uint32_t brake_start_ms = 0;
 
 static uint16_t i2c_errors = 0;
 static bool     ok_ = false;   // configured and answering; Haptic_Drive does nothing otherwise
+static uint8_t  level_ = kVibLevelDefault;   // RTP level used when the motor turns on
 
 static bool writeRegister8(uint8_t reg, uint8_t val) {
     Wire.beginTransmission(kDrv2605Addr);
@@ -103,7 +104,7 @@ void Haptic_Drive(bool on) {
     if (on) {
         if (state == DrvState::ACTIVE) return;
         if (state == DrvState::STANDBY && !writeRegister8(REG_MODE, MODE_RTP)) return;
-        if (!writeRegister8(REG_RTPIN, kVibLevel)) return;
+        if (!writeRegister8(REG_RTPIN, level_)) return;
         state = DrvState::ACTIVE;
         return;
     }
@@ -115,6 +116,13 @@ void Haptic_Drive(bool on) {
     } else if (state == DrvState::BRAKING && millis() - brake_start_ms >= kBrakeMs) {
         if (writeRegister8(REG_MODE, MODE_STANDBY_RTP)) state = DrvState::STANDBY;
     }
+}
+
+void Haptic_SetLevel(uint8_t level) {
+    if (level > kVibLevelMax) level = kVibLevelMax;
+    if (level == level_) return;
+    if (ok_ && state == DrvState::ACTIVE && !writeRegister8(REG_RTPIN, level)) return;   // retried next call
+    level_ = level;
 }
 
 bool Haptic_IsActive() {

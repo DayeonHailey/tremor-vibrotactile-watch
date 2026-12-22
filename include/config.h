@@ -25,12 +25,13 @@ constexpr uint32_t kSamplePeriodUs  = 9615;       // nominal 1/104 Hz (used only
 
 // --- Haptics (§6) ---
 constexpr uint8_t  kDrv2605Addr   = 0x5A;
-constexpr uint8_t  kVibLevel      = 80;       // RTP level (1–127), shared by Constant and Adaptive
+constexpr uint8_t  kVibLevelDefault = 80;     // RTP level (0–127) at boot; SET_VIB_LEVEL changes it (§6, ICD 1.3)
+constexpr uint8_t  kVibLevelMax     = 127;
 constexpr uint32_t kBrakeMs       = 100;      // time from OFF until standby
 #define DRV_EN_PIN D1                         // DRV2605L EN (must be HIGH at boot)
 
 // --- Firmware version (GET_INFO, DIS) ---
-constexpr uint8_t  kFwVersion[3]  = {0, 6, 1};   // 0.6.1 = S6 + watchdog
+constexpr uint8_t  kFwVersion[3]  = {0, 7, 0};   // 0.7.0 = motor level (ICD 1.3)
 #ifndef BUILD_HASH
 #define BUILD_HASH 0u                             // tools/build_hash.py injects the git hash
 #endif

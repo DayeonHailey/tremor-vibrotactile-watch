@@ -11,10 +11,12 @@ bool Haptic_Init();
 // false → call Haptic_Init again (a chip that reset on its own answers but has lost its configuration).
 bool Haptic_Check();
 uint16_t Haptic_I2cErrors();
-// Call every sample. on → RTP kVibLevel; on → off → RTP 0, then standby after kBrakeMs.
+// Call every sample. on → RTP level (Haptic_SetLevel); on → off → RTP 0, then standby after kBrakeMs.
 // Writes I2C only when the state changes.
 void Haptic_Drive(bool on);
 // Whether the motor is actually being driven (VIB_ON bit)
 bool Haptic_IsActive();
+// RTP drive level 0–127 (full scale = the 1.8 V clamp). Takes effect at once if the motor is running.
+void Haptic_SetLevel(uint8_t level);
 
 #endif

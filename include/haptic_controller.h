@@ -2,7 +2,7 @@
 #define HAPTIC_CONTROLLER_H
 
 // Condition mode × gate → motor on/off (FIRMWARE_SPEC §6). Platform-independent.
-// Vibration level is fixed by kVibLevel in config.h; this only decides on/off.
+// The vibration level is set separately (SET_VIB_LEVEL → Haptic_SetLevel); this only decides on/off.
 
 #include <stdint.h>
 #include "tremor_gate.h"

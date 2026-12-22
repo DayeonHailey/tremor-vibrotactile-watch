@@ -1,7 +1,7 @@
 #ifndef ICD_H
 #define ICD_H
 
-// Tremor watch BLE ICD v1.2 (BLE_SPEC §4–§7). Shared reference for firmware and tools/icd.py.
+// Tremor watch BLE ICD v1.3 (BLE_SPEC §4–§7). Shared reference for firmware and tools/icd.py.
 // If you change a value here, update tools/icd.py too; bump kIcdVersion on incompatible changes.
 // All multi-byte fields are little-endian (nRF52 native).
 // Platform-independent: no Arduino headers.
@@ -11,7 +11,7 @@
 namespace icd {
 
 // ICD version (upper 4 bits major, lower 4 bits minor). Bumping the major version also changes the UUID prefix.
-constexpr uint8_t kIcdVersion = 0x12;   // 1.1: FLAG_LOG_BUSY; 1.2: FLAG_SIM_ACTIVE, SIM_SET
+constexpr uint8_t kIcdVersion = 0x13;   // 1.1: FLAG_LOG_BUSY; 1.2: FLAG_SIM_ACTIVE, SIM_SET; 1.3: SET_VIB_LEVEL, Status vib_level
 
 // --- UUID (§4) ---
 // Base 7E1A____-5C3B-4D2E-9F61-8A2B3C4D5E6F. Byte array is LSB first (SoftDevice format).
@@ -89,7 +89,7 @@ struct __attribute__((packed)) DataPkt {
 static_assert(sizeof(DataPkt) == kDataMaxLen, "DataPkt 77 B");
 
 // --- Status (§7) ---
-// The spec table's "total 39 B" disagrees with the sum of fields (34 B). Fields take precedence.
+// The spec table's "total 39 B" disagreed with the sum of fields (34 B). Fields take precedence. 35 B since ICD 1.3.
 struct __attribute__((packed)) StatusPkt {
     uint8_t  state, mode, cfg_ver, trial_id, flags;
     uint8_t  err_code;
@@ -100,8 +100,9 @@ struct __attribute__((packed)) StatusPkt {
     uint16_t fifo_overrun, notify_fail, i2c_err, gyro_clip;
     uint16_t conn_interval_x125;
     uint16_t mtu;
+    uint8_t  vib_level;   // ICD 1.3: motor RTP level 0–127
 };
-static_assert(sizeof(StatusPkt) == 34, "StatusPkt 34 B");
+static_assert(sizeof(StatusPkt) == 35, "StatusPkt 35 B");
 static_assert(sizeof(StatusPkt) <= kStatusMaxLen, "Status exceeds max length");
 
 // --- Commands (§6) ---
@@ -112,6 +113,7 @@ enum Cmd : uint8_t {
     CMD_SET_MODE    = 0x10,
     CMD_SET_PARAMS  = 0x11,
     CMD_GET_PARAMS  = 0x12,
+    CMD_SET_VIB_LEVEL = 0x13,   // level u8 0–127 → Resp level u8; locked in TRIAL
     CMD_TRIAL_START = 0x20,
     CMD_TRIAL_END   = 0x21,
     CMD_STREAM      = 0x22,

@@ -20,12 +20,14 @@
 #include "tremor_gate.h"
 #include "haptic_controller.h"
 #include "backup_log.h"
+#include "config.h"
 
 // In-progress trial record (§8): written at TRIAL_START, deleted at TRIAL_END, used to resume after a reboot.
 struct TrialRecord {
     uint32_t session_id;
     uint8_t  trial_id;
     uint8_t  mode;
+    uint8_t  vib_level;   // motor level of the trial, restored with it after a reboot
 };
 
 // Persistent storage used by Device (§9). Implemented with InternalFS on the watch, faked in host tests.
@@ -69,6 +71,7 @@ class Device {
     uint8_t  flags() const;
     uint8_t  mode() const { return (uint8_t)hctrl_.mode(); }
     uint8_t  cfgVer() const { return cfg_ver_; }
+    uint8_t  vibLevel() const { return vib_level_; }
     uint8_t  trialId() const { return trial_id_; }
     uint32_t sessionId() const { return session_id_; }
     bool     cfgValid() const { return gate_.cfgValid(); }
@@ -90,6 +93,7 @@ class Device {
     uint8_t cmdStream(uint8_t on);
     uint8_t cmdTestPulse(uint16_t ms, uint32_t now_ms);
     uint8_t cmdGateReset();
+    uint8_t cmdSetVibLevel(uint8_t level);
     uint8_t cmdLogInfo(icd::LogInfoPayload* out) const;
     uint8_t cmdLogErase(uint32_t now_ms);
     uint8_t cmdSetParamField(const char* name, float value);   // Serial-only convenience
@@ -109,6 +113,7 @@ class Device {
     icd::InfoPayload info_ = {};
 
     uint8_t  cfg_ver_ = 0;
+    uint8_t  vib_level_ = kVibLevelDefault;
     uint32_t session_id_ = 0;
     bool     stream_on_ = false;
     bool     trial_ = false;

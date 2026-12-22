@@ -210,7 +210,7 @@ void BackupLog::flushData() {
 }
 
 void BackupLog::startSegment(uint32_t session_id, uint8_t trial_id, uint8_t mode, uint8_t cfg_ver,
-                             uint8_t reason) {
+                             uint8_t reason, uint8_t vib_level) {
     memset(&hdr_, 0, sizeof(hdr_));
     hdr_.magic = kMagicSegment;
     hdr_.session_id = session_id;
@@ -218,6 +218,7 @@ void BackupLog::startSegment(uint32_t session_id, uint8_t trial_id, uint8_t mode
     hdr_.mode = mode;
     hdr_.cfg_ver = cfg_ver;
     hdr_.reason = reason;
+    hdr_.vib_level = vib_level;
     active_ = true;
     need_header_ = true;
     clearPage();
@@ -331,9 +332,9 @@ bool BackupLog::dumpStep(EmitFn emit) {
         dump_session_ = h.session_id;
         dump_trial_ = h.trial_id;
         len = snprintf(line, sizeof(line),
-                       "#SEG %lu session_id=%lu trial_id=%u mode=%u cfg_ver=%u seq0=%lu t_us=%lu reason=%u\n",
+                       "#SEG %lu session_id=%lu trial_id=%u mode=%u cfg_ver=%u seq0=%lu t_us=%lu reason=%u vib=%u\n",
                        (unsigned long)dump_seg_++, (unsigned long)h.session_id, h.trial_id, h.mode, h.cfg_ver,
-                       (unsigned long)h.seq0, (unsigned long)h.t_us, h.reason);
+                       (unsigned long)h.seq0, (unsigned long)h.t_us, h.reason, h.vib_level);
         emit(line, len);
         return true;
     }
