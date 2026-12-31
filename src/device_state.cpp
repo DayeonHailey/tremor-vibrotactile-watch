@@ -50,6 +50,7 @@ uint8_t Device::flags() const {
     if (gap_pending_) f |= FLAG_GAP_PENDING;
     if (cfgValid()) f |= FLAG_CFG_VALID;
     if (rebooted_in_trial_) f |= FLAG_REBOOTED_IN_TRIAL;
+    if (motor_hold_) f |= FLAG_MOTOR_HOLD;
     if (log_) {
         if (log_->active()) f |= FLAG_LOG_ACTIVE;
         if (log_->nearFull()) f |= FLAG_LOG_NEAR_FULL;
@@ -70,7 +71,7 @@ void Device::onDataSent(uint32_t seq0, uint8_t n) {
 }
 
 bool Device::motorOn(const GateOutput& g, uint32_t now_ms) const {
-    if (trial_) return hctrl_.decide(g);
+    if (trial_) return !motor_hold_ && hctrl_.decide(g);
     return pulse_on_ && (int32_t)(pulse_end_ms_ - now_ms) > 0;
 }
 
@@ -195,6 +196,7 @@ uint8_t Device::cmdTrialEnd(uint8_t trial_id) {
     // reboot would resume it.
     trial_ = false;
     trial_id_ = 0;
+    motor_hold_ = false;
     rebooted_in_trial_ = false;
     hctrl_.setTrialActive(false);
     status_dirty_ = true;
@@ -208,6 +210,13 @@ uint8_t Device::cmdStream(uint8_t on) {
     stream_on_ = (on == 1);
     // The PC has read the gap from Status by now; a still-open gap is kept
     if (!gap_open_) gap_pending_ = false;
+    status_dirty_ = true;
+    return RS_OK;
+}
+
+uint8_t Device::cmdMotorHold(uint8_t on) {
+    if (on > 1) return RS_OUT_OF_RANGE;
+    motor_hold_ = (on == 1);
     status_dirty_ = true;
     return RS_OK;
 }
@@ -324,6 +333,10 @@ uint8_t Device::dispatch(const uint8_t* req, size_t len, uint8_t* payload, uint8
         case CMD_TEST_PULSE:
             if (n != 2) return RS_BAD_LEN;
             return cmdTestPulse(readArg<uint16_t>(a), now_ms);
+
+        case CMD_MOTOR_HOLD:
+            if (n != 1) return RS_BAD_LEN;
+            return cmdMotorHold(a[0]);
 
         case CMD_GATE_RESET:
             if (n != 0) return RS_BAD_LEN;

@@ -27,6 +27,7 @@ static SimGen sim;
 //   t<id>           start trial <id> (1–255); t0 ends the current trial. m and p are rejected during a trial
 //   v<ms>           test pulse (100–2000 ms, not during a trial)
 //   b<0–127>        motor level (SET_VIB_LEVEL; not during a trial)
+//   h<0|1>          1 = keep the motor off, also during a trial (MOTOR_HOLD); the end of a trial clears it
 //   ?               print parameters and CSV header
 //   c               start cycle profiling (prints per-stage min/avg/max after 10k samples, §8)
 //   s               print IMU/FIFO/BLE/log counters (seq, overrun, I2C errors, MTU, ...)
@@ -466,6 +467,9 @@ static void handleLine(char* line) {
         }
         case 'b':   // motor level 0–127 (SET_VIB_LEVEL)
             reply(parseUint(line + 1, 255, &v) ? dev.cmdSetVibLevel((uint8_t)v) : icd::RS_BAD_LEN, line);
+            break;
+        case 'h':   // MOTOR_HOLD
+            reply(parseUint(line + 1, 255, &v) ? dev.cmdMotorHold((uint8_t)v) : icd::RS_BAD_LEN, line);
             break;
         case 'r':
             reply(dev.cmdGateReset(), line);

@@ -1,7 +1,7 @@
 #ifndef ICD_H
 #define ICD_H
 
-// Tremor watch BLE ICD v1.3 (BLE_SPEC §4–§7). Shared reference for firmware and tools/icd.py.
+// Tremor watch BLE ICD v1.4 (BLE_SPEC §4–§7). Shared reference for firmware and tools/icd.py.
 // If you change a value here, update tools/icd.py too; bump kIcdVersion on incompatible changes.
 // All multi-byte fields are little-endian (nRF52 native).
 // Platform-independent: no Arduino headers.
@@ -11,7 +11,7 @@
 namespace icd {
 
 // ICD version (upper 4 bits major, lower 4 bits minor). Bumping the major version also changes the UUID prefix.
-constexpr uint8_t kIcdVersion = 0x13;   // 1.1: FLAG_LOG_BUSY; 1.2: FLAG_SIM_ACTIVE, SIM_SET; 1.3: SET_VIB_LEVEL, Status vib_level
+constexpr uint8_t kIcdVersion = 0x14;   // 1.1: FLAG_LOG_BUSY; 1.2: FLAG_SIM_ACTIVE, SIM_SET; 1.3: SET_VIB_LEVEL, Status vib_level; 1.4: MOTOR_HOLD, FLAG_MOTOR_HOLD
 
 // --- UUID (§4) ---
 // Base 7E1A____-5C3B-4D2E-9F61-8A2B3C4D5E6F. Byte array is LSB first (SoftDevice format).
@@ -48,6 +48,7 @@ constexpr uint8_t FLAG_CFG_VALID         = 1u << 3;
 constexpr uint8_t FLAG_REBOOTED_IN_TRIAL = 1u << 4;
 constexpr uint8_t FLAG_LOG_BUSY          = 1u << 5;   // erase or USB dump running (§6 LOG_ERASE, §10)
 constexpr uint8_t FLAG_SIM_ACTIVE        = 1u << 6;   // simulated tremor is being added (sim firmware only)
+constexpr uint8_t FLAG_MOTOR_HOLD        = 1u << 7;   // ICD 1.4: the motor is kept off (MOTOR_HOLD)
 
 // Status err_code (§7)
 enum ErrCode : uint8_t {
@@ -117,6 +118,7 @@ enum Cmd : uint8_t {
     CMD_TRIAL_START = 0x20,
     CMD_TRIAL_END   = 0x21,
     CMD_STREAM      = 0x22,
+    CMD_MOTOR_HOLD  = 0x23,   // on u8: 1 keeps the motor off, also in TRIAL; cleared by TRIAL_END and a reboot
     CMD_TEST_PULSE  = 0x30,
     CMD_GATE_RESET  = 0x31,
     CMD_LOG_INFO    = 0x40,

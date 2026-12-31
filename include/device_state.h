@@ -8,6 +8,8 @@
 // States: IDLE (no connection or STREAM off) / STREAMING / TRIAL.
 // Safety rule: the motor runs only in TRIAL (per mode). TEST_PULSE is the only exception and
 // is rejected during TRIAL. In every other state the motor is off regardless of mode.
+// MOTOR_HOLD keeps the motor off for parts of a trial (countdown, cube on its way back). It is not stored: after a
+// reboot in TRIAL the mode alone decides, until the PC sends it again.
 //
 // Gap tracking (§8): if the link drops during TRIAL, the trial continues. The gap is the half-open
 // seq range [gap_seq_start, gap_seq_end): end = next seq when the PC re-subscribes to Data. Packets queued in
@@ -91,6 +93,7 @@ class Device {
     uint8_t cmdTrialStart(uint8_t trial_id);
     uint8_t cmdTrialEnd(uint8_t trial_id);
     uint8_t cmdStream(uint8_t on);
+    uint8_t cmdMotorHold(uint8_t on);
     uint8_t cmdTestPulse(uint16_t ms, uint32_t now_ms);
     uint8_t cmdGateReset();
     uint8_t cmdSetVibLevel(uint8_t level);
@@ -117,6 +120,7 @@ class Device {
     uint32_t session_id_ = 0;
     bool     stream_on_ = false;
     bool     trial_ = false;
+    bool     motor_hold_ = false;   // motor off although the mode wants it; may be set before TRIAL_START
     uint8_t  trial_id_ = 0;
 
     uint32_t pulse_end_ms_ = 0;
